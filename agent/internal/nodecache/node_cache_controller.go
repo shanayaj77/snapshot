@@ -7,7 +7,6 @@ import (
 	"context"
 	"maps"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -42,6 +41,9 @@ const (
 	cacheProbeRetryInterval = 5 * time.Second
 	// cacheCleanRetryMax caps the delay between failed startup cleanups.
 	cacheCleanRetryMax = time.Minute
+	// cacheRemovalRetryMaxSteps caps the delay between failed removals, in
+	// steps of cacheRetryInterval.
+	cacheRemovalRetryMaxSteps = 30
 	// cacheFirstRetryDelay and cacheLaterRetryDelay are the waits after the
 	// first and the second failed fill.
 	cacheFirstRetryDelay = time.Minute
@@ -51,6 +53,7 @@ const (
 )
 
 type localRetry struct {
+	kind      opKind
 	lastError string
 	failures  int
 	notBefore time.Time
@@ -69,12 +72,12 @@ type Controller struct {
 	eventQueue     chan corev1.Event
 	broker         Broker
 
-	// wake reports a change of the object.
+	// wake reports a change of the object or a missing copy.
 	wake chan struct{}
 	// done carries the results of the running operations.
 	done chan outcome
-	// current holds the last acknowledged sizes for the fill worker.
-	current atomic.Pointer[snapshotv1alpha1.SnapshotNodeCache]
+	// view is what restores read.
+	view *restoreView
 
 	// cacheUID is the node cache object that the fields below belong to.
 	cacheUID ktypes.UID
@@ -92,6 +95,10 @@ type Controller struct {
 	withdrawn *operation
 	// retries delay failed local work separately from fill attempts.
 	retries map[string]localRetry
+	// lastRemoved makes removals take turns.
+	lastRemoved string
+	// After a timeout, give a due removal a turn before another inspection retry.
+	inspectionTimedOut bool
 	// API reads and writes retry independently of local work.
 	readError, writeError string
 }
@@ -118,6 +125,7 @@ func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dyn
 		done:           make(chan outcome, 2),
 		retries:        make(map[string]localRetry),
 	}
+	c.view = &restoreView{notify: c.wakeController, pending: make(map[missingPath]*missingReport)}
 	return c
 }
 
@@ -270,23 +278,11 @@ func (c *Controller) writeAndStart(ctx context.Context, obj, next *snapshotv1alp
 	if changed {
 		c.updateCacheView(ctx, next)
 	}
-	c.startPlannedWork(ctx, work.local, work.fill)
+	c.startPlannedWork(ctx, next, work.local, work.fill)
 	if changed {
 		return next, 0
 	}
 	return nil, c.nextWakeDelay(obj, now, work.waitForStore)
-}
-
-// A check of the previous directory also expires when the selection changes.
-func snapshotDeselected(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
-	if selected := cacheSelection(next, row.ContentUID); selected != nil {
-		return checkedPending(row) && row.ArtifactUID != selected.ArtifactUID
-	}
-	return !cacheRowHoldsDirectory(row)
-}
-
-func (c *Controller) onSnapshotDeselected(next *snapshotv1alpha1.SnapshotNodeCache, uid string) {
-	dropRow(next, uid)
 }
 
 // Repeat inspections on retry. A lost reply may mean Kubernetes already recorded Filling.
@@ -298,7 +294,16 @@ func (c *Controller) keepResultsForRetry(fill *operation) {
 }
 
 // Workers can start once the status confirms the plan.
-func (c *Controller) startPlannedWork(ctx context.Context, local, fill *operation) {
+func (c *Controller) startPlannedWork(ctx context.Context, next *snapshotv1alpha1.SnapshotNodeCache, local, fill *operation) {
+	if local != nil && local.kind == opRemove {
+		// Use the confirmed row, including the transition time assigned during the write.
+		row := cacheRow(next, local.row.ContentUID)
+		if row == nil || row.State != snapshotv1alpha1.NodeCacheCopyRemoving {
+			local = nil
+		} else {
+			local.row = *row.DeepCopy()
+		}
+	}
 	if local != nil {
 		c.startOperation(ctx, local)
 	}
@@ -330,10 +335,10 @@ func (c *Controller) read(ctx context.Context) (*snapshotv1alpha1.SnapshotNodeCa
 	return obj, nil
 }
 
-// updateCacheView records the latest sizes and discards obsolete retry state.
+// Publish the latest object to restores and discard state for copies that are gone.
 func (c *Controller) updateCacheView(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache) {
-	previous := c.current.Load()
-	c.current.Store(obj)
+	previous := c.view.object.Load()
+	c.view.object.Store(obj)
 	var uid ktypes.UID
 	if obj != nil {
 		uid = obj.UID
@@ -347,6 +352,9 @@ func (c *Controller) updateCacheView(ctx context.Context, obj *snapshotv1alpha1.
 		c.emitTransitions(ctx, previous, obj)
 	}
 	if obj == nil {
+		c.view.mu.Lock()
+		clear(c.view.pending)
+		c.view.mu.Unlock()
 		return
 	}
 	c.forgetOldChecks(previous, obj)
@@ -358,6 +366,8 @@ func (c *Controller) onNodeCacheReplaced(uid ktypes.UID) {
 		c.onFillWithdrawn()
 	}
 	c.cacheUID, c.finished, c.unconfirmed = uid, nil, nil
+	c.lastRemoved = ""
+	c.inspectionTimedOut = false
 	c.writeError = ""
 	maps.DeleteFunc(c.retries, func(key string, _ localRetry) bool { return key != cacheCleanKey })
 }
@@ -393,8 +403,8 @@ func (c *Controller) nextWakeDelay(obj *snapshotv1alpha1.SnapshotNodeCache, now 
 	}
 	if grant := cacheGrant(obj); grant != nil {
 		row := cacheRow(obj, grant.ContentUID)
-		// A running inspection wakes the controller when it finishes.
-		if waitForStore && c.local == nil {
+		// Only an unrelated removal can run alongside a new fill.
+		if waitForStore && canFillAlongside(grant, c.local, nil) {
 			by(now.Add(cacheProbeRetryInterval))
 		}
 		if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending {

@@ -31,6 +31,26 @@ func Read(basePath, contentUID, container string) (Copy, error) {
 	if err != nil {
 		return Copy{}, err
 	}
+	return readManifest(path, contentUID, container)
+}
+
+// A managed restore must distinguish a missing directory from a dangling link.
+func readManaged(basePath, uid, container string) (Copy, error) {
+	path, err := nsmount.ResolveArtifactPath(basePath, uid, container)
+	if err != nil {
+		return Copy{}, err
+	}
+	absent, err := directoryAbsent(path, basePath)
+	if err != nil {
+		return Copy{}, err
+	}
+	if absent {
+		return Copy{}, os.ErrNotExist
+	}
+	return readManifest(path, uid, container)
+}
+
+func readManifest(path, contentUID, container string) (Copy, error) {
 	manifest, err := types.ReadManifest(path)
 	copy := Copy{Path: path, Manifest: manifest}
 	if err != nil {
@@ -45,11 +65,24 @@ func Read(basePath, contentUID, container string) (Copy, error) {
 // DirectoryAbsent rejects a link at any component, including a dangling
 // link. Callers construct this absolute path through the artifact layout API.
 func DirectoryAbsent(path string) (bool, error) {
-	current := string(filepath.Separator)
-	for _, part := range strings.Split(strings.TrimPrefix(path, current), string(filepath.Separator)) {
-		current = filepath.Join(current, part)
-		info, err := os.Lstat(current)
+	return directoryAbsent(path, "")
+}
+
+func directoryAbsent(path, root string) (bool, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false, ErrInvalidCopy
+	}
+	// Check each path prefix once, including the final directory.
+	for end := 1; end <= len(path); end++ {
+		if end < len(path) && path[end] != filepath.Separator {
+			continue
+		}
+		info, err := os.Lstat(path[:end])
 		if errors.Is(err, os.ErrNotExist) {
+			// A missing cache mount tells us nothing about this copy.
+			if end <= len(root) {
+				return false, errors.New("node cache root unavailable")
+			}
 			return true, nil
 		}
 		if err != nil {

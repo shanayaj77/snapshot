@@ -22,6 +22,39 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
+func TestCacheFillWaitsForRemovalOfSharedDirectory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{
+			ContentUID: "old-import", ArtifactUID: "content-uid",
+			State: snapshotv1alpha1.NodeCacheCopyRemoving, Size: resource.NewQuantity(10, resource.BinarySI),
+		}}
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		release := make(chan struct{})
+		h.broker.probe = func(ctx context.Context, _, _ string) (CopyState, error) {
+			select {
+			case <-release:
+				return CopyAbsent, nil
+			case <-ctx.Done():
+				return CopyUnknown, ctx.Err()
+			}
+		}
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		// Reconcile again while the shared directory check is still running.
+		h.tick(time.Second)
+		synctest.Wait()
+		during := cacheOperations(h.broker)
+		close(release)
+		synctest.Wait()
+		require.Equal(t, []fakeCacheCall{{uid: "content-uid"}}, h.broker.probes)
+		require.Equal(t, []string{"clean"}, during)
+		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(readNodeCache(t, h)))
+	})
+}
+
 func TestNodeCacheMixedSelectionOnlyInspectsNewCopy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(false)
@@ -274,17 +307,26 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(false)
 		for i := range snapshotv1alpha1.NodeCacheMaxSnapshots - 1 {
+			uid := fmt.Sprintf("old-%03d", i)
+			obj.Spec.Snapshots = append(obj.Spec.Snapshots, snapshotv1alpha1.NodeCacheSnapshot{
+				Namespace: "work", Name: uid, ContentUID: uid, ArtifactUID: uid, ContentName: uid, Policies: []string{"policy"},
+			})
 			obj.Status.Snapshots = append(obj.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{
-				ContentUID: fmt.Sprintf("old-%03d", i), State: snapshotv1alpha1.NodeCacheCopyReady,
-				Size: resource.NewQuantity(1, resource.BinarySI),
+				Namespace: "work", Name: uid, ContentUID: uid, ArtifactUID: uid,
+				State: snapshotv1alpha1.NodeCacheCopyReady, Size: resource.NewQuantity(1, resource.BinarySI),
 			})
 		}
-		var reads, inspections, stopAt atomic.Int64
+		var reads, inspections, stopAt, deletes atomic.Int64
+		var allowContent atomic.Bool
+		release := make(chan struct{}, 1)
+		defer close(release)
 		var h *cacheHarness
 		h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
 			if _, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {
 				inspections.Add(1)
-				return apierrors.NewServiceUnavailable("content read unavailable")
+				if !allowContent.Load() {
+					return apierrors.NewServiceUnavailable("content read unavailable")
+				}
 			}
 			if _, ok := o.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext {
 				// Stop a read loop so that the assertion below reports it.
@@ -294,6 +336,15 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 			}
 			return cl.Get(ctx, key, o, opts...)
 		}})
+		h.broker.delete = func(ctx context.Context, _, _ string) error {
+			deletes.Add(1)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-release:
+				return nil
+			}
+		}
 		writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 		h.start()
 		h.call("clean")
@@ -308,13 +359,14 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 			h.controller.wakeController()
 			synctest.Wait()
 		}
+		allowContent.Store(true)
 		setRows(func(live *snapshotv1alpha1.SnapshotNodeCache) {
 			live.Status.Snapshots = append(live.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{
-				ContentUID: "old-499", State: snapshotv1alpha1.NodeCacheCopyReady,
-				Size: resource.NewQuantity(1, resource.BinarySI),
+				ContentUID: "old-499", Name: "old-499", Namespace: "work", ArtifactUID: "old-499",
+				State: snapshotv1alpha1.NodeCacheCopyRemoving, Size: resource.NewQuantity(1, resource.BinarySI),
 			})
 		})
-
+		require.EqualValues(t, 1, deletes.Load())
 		readsBefore, inspectionsBefore := reads.Load(), inspections.Load()
 		stopAt.Store(readsBefore + 8)
 		for range 12 {
@@ -325,11 +377,12 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 		require.Equal(t, readsBefore, reads.Load(), "a full row table must not cause API reads")
 		require.Equal(t, inspectionsBefore, inspections.Load())
 
-		setRows(func(live *snapshotv1alpha1.SnapshotNodeCache) {
-			live.Status.Snapshots = live.Status.Snapshots[:len(live.Status.Snapshots)-1]
-		})
+		release <- struct{}{}
+		synctest.Wait()
+		h.clock.Step(cacheProbeRetryInterval)
+		synctest.Wait()
 		t.Logf("after freeing a row: %d content reads", inspections.Load()-inspectionsBefore)
-		require.Equal(t, inspectionsBefore+1, inspections.Load(), "the inspection retries when a row is free")
+		require.Equal(t, inspectionsBefore+1, inspections.Load(), "retry once when a row is free")
 	})
 }
 
@@ -397,7 +450,6 @@ func TestCacheLastStatusEntryGoesToExistingCopy(t *testing.T) {
 		h.start()
 		h.call("clean")
 		synctest.Wait()
-		require.Equal(t, []string{"absent", "content-uid"}, h.broker.inspected())
 		for len(h.patches) > 0 {
 			patch := <-h.patches
 			if len(patch.Status.Snapshots) == snapshotv1alpha1.NodeCacheMaxSnapshots {
@@ -441,11 +493,12 @@ func TestCacheDiscoveryWaitsForCleanup(t *testing.T) {
 		close(release)
 		synctest.Wait()
 		require.NoError(t, err)
-		require.Empty(t, current.Status.Snapshots, "deselection still applies during cleanup")
+		require.NotNil(t, cacheRow(current, "old"), "deselection must wait for cleanup")
 		require.Empty(t, before)
 		require.Equal(t, []string{"clean"}, calls)
 		require.Equal(t, []string{"content-uid"}, h.broker.inspected())
-		h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyPending))
+		live := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyPending))
+		require.Nil(t, cacheRow(live, "old"))
 	})
 }
 
@@ -488,6 +541,63 @@ func TestCacheInspectionTimeoutKeepsCompletedResults(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, []string{"content-uid", "absent", "timeout", "last", "timeout"}, h.broker.inspected())
 	})
+}
+
+func TestCacheRemovalUsesConfirmedRow(t *testing.T) {
+	for _, reply := range []string{"confirmed", "gone"} {
+		t.Run(reply, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(true)
+				old := snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: "old"}
+				obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{readyRow(old, "old", 10)}
+				var proposed atomic.Bool
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, o client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						next := o.(*snapshotv1alpha1.SnapshotNodeCache)
+						row := cacheRow(next, "old")
+						if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyRemoving {
+							proposed.Store(true)
+							// Model the accepted row changing between planning and launch.
+							if reply == "gone" {
+								dropRow(next, "old")
+							} else {
+								stamp := metav1.NewTime(time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC))
+								row.LastTransitionTime = &stamp
+							}
+						}
+						return cl.SubResource(sub).Patch(ctx, o, patch, opts...)
+					},
+				})
+				release := make(chan struct{})
+				h.broker.clean = func(ctx context.Context) error {
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				h.broker.delete = func(context.Context, string, string) error { return nil }
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				before := readNodeCache(t, h)
+				close(release)
+				synctest.Wait()
+				require.NotNil(t, cacheRow(before, "old"))
+				require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(before, "old").State)
+				require.True(t, proposed.Load())
+				final := readNodeCache(t, h)
+				require.Nil(t, cacheRow(final, "old"))
+				require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(final))
+				want := []string{"clean", "stage", "commit"}
+				if reply == "confirmed" {
+					want = append(want, "delete")
+				}
+				require.ElementsMatch(t, want, cacheOperations(h.broker))
+			})
+		})
+	}
 }
 
 func TestCacheSlowCopiesDoNotKeepALaterCopyFromItsCheck(t *testing.T) {
@@ -583,4 +693,114 @@ func TestCacheSlowContentReadEndsTheInspectionBatch(t *testing.T) {
 			})
 		})
 	}
+}
+
+func holdCacheDelete(h *cacheHarness) chan struct{} {
+	release := make(chan struct{})
+	h.broker.delete = func(ctx context.Context, _, _ string) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return release
+}
+
+func TestCacheFillOverlapsUnrelatedRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		grantAtStart bool
+	}{
+		{"planned removal", true},
+		{"running removal", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(tc.grantAtStart)
+				obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{
+					ContentUID: "old", ArtifactUID: "other",
+					State: snapshotv1alpha1.NodeCacheCopyRemoving, Size: resource.NewQuantity(10, resource.BinarySI),
+				}}
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+				release := holdCacheDelete(h)
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				before := cacheOperations(h.broker)
+				if !tc.grantAtStart {
+					h.edit(func(cache *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(cache, 0) })
+					synctest.Wait()
+				}
+				during := cacheOperations(h.broker)
+				close(release)
+				synctest.Wait()
+				if !tc.grantAtStart {
+					require.Equal(t, []string{"clean", "delete"}, before)
+				}
+				require.ElementsMatch(t, []string{"clean", "delete", "stage", "commit"}, during)
+				require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(readNodeCache(t, h)))
+			})
+		})
+	}
+}
+
+func TestCacheSlowProbesYieldToRemovalBeforeFill(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		for _, uid := range []string{"first", "second", "fresh", "remove"} {
+			s := obj.Spec.Snapshots[0]
+			s.ContentUID, s.ArtifactUID, s.ContentName = uid, uid, uid
+			obj.Status.Snapshots = append(obj.Status.Snapshots, readyRow(*cachePending(s, nil), uid, 10))
+			if uid != "remove" {
+				obj.Spec.Snapshots = append(obj.Spec.Snapshots, s)
+			}
+		}
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		// Reports received during cleanup require a probe even at the same version.
+		clean := make(chan struct{})
+		h.broker.clean = func(ctx context.Context) error {
+			select {
+			case <-clean:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		var probesStarted atomic.Int32
+		h.broker.probe = func(context.Context, string, string) (CopyState, error) {
+			if probesStarted.Add(1) > 3 {
+				return CopyPresent, nil
+			}
+			// Each timeout makes the previous probe due again.
+			h.clock.Step(cacheProbeRetryInterval)
+			return CopyUnknown, context.DeadlineExceeded
+		}
+		release := holdCacheDelete(h)
+		h.start()
+		h.call("clean")
+		access := h.controller.RestoreAccess()
+		for _, s := range obj.Spec.Snapshots[1:] {
+			access.ReportMissing(access.Lookup(s.ContentUID), "main")
+		}
+		synctest.Wait()
+		close(clean)
+		synctest.Wait()
+		current := &snapshotv1alpha1.SnapshotNodeCache{}
+		err := h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, current)
+		probes := append([]fakeCacheCall(nil), h.broker.probes...)
+		during := cacheOperations(h.broker)
+		close(release)
+		synctest.Wait()
+		require.NoError(t, err)
+		require.Nil(t, cacheRow(current, "content-uid"))
+		require.ElementsMatch(t, []fakeCacheCall{
+			{uid: "first", container: "main"},
+			{uid: "second", container: "main"},
+			{uid: "fresh", container: "main"},
+		}, probes)
+		require.Equal(t, []string{"clean", "delete"}, during)
+		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(readNodeCache(t, h)))
+	})
 }

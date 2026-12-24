@@ -106,6 +106,9 @@ func sameContainers(expected, actual []string) bool {
 
 // inspect looks at one copy. It never changes the disk.
 func (c *Controller) inspect(ctx context.Context, target inspection) finding {
+	if target.purpose == verifyMissingContainer {
+		return c.inspectMissing(ctx, target)
+	}
 	// A row that holds a directory names it. Otherwise the selection does.
 	artifactUID := target.artifactUID
 	if artifactUID == "" && target.snapshot != nil {
@@ -186,17 +189,35 @@ func cacheContentIdentity(content *snapshotv1alpha1.PodSnapshotContent) (string,
 	return uid, containers, nil
 }
 
-// Recover interrupted attempts before discovering other selected copies.
+// Only a missing-container check can run beside a fill. It cannot add bytes.
 func (c *Controller) pendingChecks(next *snapshotv1alpha1.SnapshotNodeCache, now time.Time) []inspection {
+	var targets []inspection
 	for i := range next.Status.Snapshots {
 		row := &next.Status.Snapshots[i]
-		if row.State == snapshotv1alpha1.NodeCacheCopyFilling && c.retryDue(row.ContentUID, now) {
-			return []inspection{{purpose: resolveFill, uid: row.ContentUID, from: row.State,
-				withdrawn:   c.withdrawn != nil && c.withdrawn.fillingRow(next) == row,
-				artifactUID: cacheRowArtifactUID(row), snapshot: cacheSelection(next, row.ContentUID).DeepCopy()}}
+		if !c.retryDue(row.ContentUID, now) {
+			continue
 		}
+		selected := cacheSelection(next, row.ContentUID)
+		target := inspection{uid: row.ContentUID, from: row.State, artifactUID: cacheRowArtifactUID(row)}
+		switch {
+		case c.fill == nil && row.State == snapshotv1alpha1.NodeCacheCopyFilling:
+			target.purpose = resolveFill
+			target.withdrawn = c.withdrawn != nil && c.withdrawn.fillingRow(next) == row
+		case c.fill == nil && row.Reason == snapshotv1alpha1.NodeCacheCopyMissing && selected == nil:
+			target.purpose = recoverWithdrawnCopy
+		case row.State == snapshotv1alpha1.NodeCacheCopyReady && selected != nil:
+			target.container, target.report = c.view.nextMiss(row.ContentUID)
+			if target.report == nil || c.fill != nil && c.fill.snapshot.ArtifactUID == target.artifactUID {
+				continue
+			}
+			target.purpose = verifyMissingContainer
+		default:
+			continue
+		}
+		target.snapshot = selected.DeepCopy()
+		targets = append(targets, target)
 	}
-	return nil
+	return targets
 }
 
 // Stage checks the granted directory when space is available. Other copies
@@ -221,10 +242,14 @@ func (c *Controller) discoveryChecks(next *snapshotv1alpha1.SnapshotNodeCache, g
 	for i := range next.Spec.Snapshots {
 		s := &next.Spec.Snapshots[i]
 		if c.needsDiscovery(next, s, grant, free, now) {
-			checks = append(checks, inspection{purpose: discoverCopy, uid: s.ContentUID, snapshot: s.DeepCopy()})
+			checks = append(checks, newDiscoveryInspection(s))
 		}
 	}
 	return checks
+}
+
+func newDiscoveryInspection(s *snapshotv1alpha1.NodeCacheSnapshot) inspection {
+	return inspection{purpose: discoverCopy, uid: s.ContentUID, snapshot: s.DeepCopy()}
 }
 
 // Report existing copies first so they get any remaining status rows.
@@ -233,6 +258,9 @@ func (result *outcome) checkedCopies(yield func(inspection, finding) bool) {
 		for i, found := range result.findings {
 			target := result.op.targets[i]
 			if found.State.unresolved() || (found.State == CopyPresent) != present {
+				continue
+			}
+			if target.purpose == verifyMissingContainer && found.State != CopyAbsent {
 				continue
 			}
 			if !yield(target, found) {
@@ -253,6 +281,9 @@ func (target inspection) matches(row *snapshotv1alpha1.NodeCacheSnapshotStatus, 
 	}
 	if state != target.from {
 		return false
+	}
+	if target.purpose == recoverWithdrawnCopy {
+		return selected == nil
 	}
 	if target.snapshot == nil || selected == nil {
 		// An interrupted fill can publish even after its selection is gone.
@@ -293,6 +324,10 @@ func (c *Controller) onCopyChecked(next *snapshotv1alpha1.SnapshotNodeCache, tar
 		} else if free, err := cacheFreeBytes(next, c.maxSize); err == nil && free == 0 {
 			setRow(next, *refusedRow(*selected, row))
 		}
+	case verifyMissingContainer:
+		markCopyMissing(row)
+	case recoverWithdrawnCopy:
+		recoverMissingCopy(next, row, found)
 	case discoverCopy:
 		recordDiscoveredCopy(next, selected, found)
 	}
@@ -311,4 +346,22 @@ func recordDiscoveredCopy(next *snapshotv1alpha1.SnapshotNodeCache, selected *sn
 	pending := cachePending(*selected, nil)
 	pending.ArtifactUID = selected.ArtifactUID
 	setRow(next, *pending)
+}
+
+// A deselected copy reported missing can still have files that PageBroker must remove.
+func recoverMissingCopy(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv1alpha1.NodeCacheSnapshotStatus, found finding) {
+	switch found.State {
+	case CopyPresent:
+		setRow(next, readyRow(*row, found.artifactUID, found.Size))
+	case CopyAbsent, CopyBlocked:
+		dropRow(next, row.ContentUID)
+	}
+}
+
+func markCopyMissing(row *snapshotv1alpha1.NodeCacheSnapshotStatus) {
+	row.State = snapshotv1alpha1.NodeCacheCopyFailed
+	row.Reason = snapshotv1alpha1.NodeCacheCopyMissing
+	row.ArtifactUID = cacheRowArtifactUID(row)
+	row.Size = nil
+	row.Message = "a restore found no local copy"
 }

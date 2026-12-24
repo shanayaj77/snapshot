@@ -253,15 +253,14 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- end -}}
 {{- define "snapshot.modelStreamerConfigPath" -}}{{ include "snapshot.modelStreamerMountDir" . }}/model-streamer.json{{- end -}}
 
-{{/* Rolls the agent when the values behind its config.yaml change. The agent
-     reads that file once at startup, so without this a helm upgrade that only
-     changes one of them updates the ConfigMap and leaves every running agent
-     on the old setting. Hashes the raw values for the reason given above, and
-     stays apart from operatorConfigChecksum so that an agent-only setting does
-     not restart the operator. storage.nodeCache.enabled, the one other value
-     config.yaml renders, already changes the pod template. */}}
+{{/* The agent reads config.yaml at startup. Include the size and timeout
+     only when managed mode adds them to that file. */}}
 {{- define "snapshot.agentConfigChecksum" -}}
-{{- toYaml (dict "config" .Values.config "restoreMode" .Values.pageBroker.restoreMode) | sha256sum -}}
+{{- $cache := dict -}}
+{{- if include "snapshot.nodeCacheManaged" . -}}
+{{- $cache = dict "maxSize" .Values.storage.nodeCache.maxSize "fillTimeout" (get .Values.storage.nodeCache "fillTimeout" | default "2h") -}}
+{{- end -}}
+{{- toYaml (dict "config" .Values.config "restoreMode" .Values.pageBroker.restoreMode "nodeCache" $cache) | sha256sum -}}
 {{- end -}}
 
 {{/* PageBroker's S3 limits object: the configured limits, with the staging
@@ -600,7 +599,7 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 
 {{/* Scale a decimal as digits. Intermediate digit products fit int64. This
-     avoids float rounding. Set exact to reject fractional results. */}}
+     avoids float rounding and rejects fractional bytes. */}}
 {{- define "snapshot.nodeCacheScaledNumber" -}}
 {{- $parts := splitList "." .number -}}
 {{- $digits := first $parts -}}
@@ -624,14 +623,14 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- if gt $scale 0 -}}
 {{- $cut := max 0 (sub (len $digits) $scale) | int -}}
-{{- if and .exact (regexMatch "[1-9]" (substr $cut (len $digits) $digits)) -}}{{- fail .error -}}{{- end -}}
+{{- if regexMatch "[1-9]" (substr $cut (len $digits) $digits) -}}{{- fail .error -}}{{- end -}}
 {{- $digits = substr 0 $cut $digits | default "0" -}}
 {{- else if lt $scale 0 -}}
 {{- if gt (add (len $digits) (mul -1 $scale)) 19 -}}{{- fail .error -}}{{- end -}}
 {{- $digits = printf "%s%s" $digits (repeat (int (mul -1 $scale)) "0") -}}
 {{- end -}}
 {{- $digits = regexReplaceAll "^0+" $digits "" | default "0" -}}
-{{- $limit := .limit | default "9223372036854775807" -}}
+{{- $limit := "9223372036854775807" -}}
 {{- if or (gt (len $digits) (len $limit)) (and (eq (len $digits) (len $limit)) (gt $digits $limit)) -}}{{- fail .error -}}{{- end -}}
 {{- $digits -}}
 {{- end -}}
@@ -646,7 +645,7 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- $number := regexFind "^[0-9]+(\\.[0-9]+)?" $size -}}
 {{- $suffix := trimPrefix $number $size -}}
 {{- if eq $number "" -}}{{- fail $sizeError -}}{{- end -}}
-{{- $args := dict "number" $number "exact" true "error" $sizeError -}}
+{{- $args := dict "number" $number "error" $sizeError -}}
 {{- if regexMatch "^[eE][+-]?[0-9]+$" $suffix -}}
 {{- $exponent := trimPrefix "e" (lower $suffix) -}}
 {{- $magnitude := regexReplaceAll "^[+-]?0*" $exponent "" | default "0" -}}
@@ -668,6 +667,15 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- $bytes := include "snapshot.nodeCacheScaledNumber" $args -}}
 {{- if or (eq $bytes "0") (and (hasKey $args "factor") (eq $bytes "9223372036854775807")) -}}{{- fail $sizeError -}}{{- end -}}
+{{- $timeout := "2h" -}}
+{{- if hasKey $cache "fillTimeout" -}}{{- $timeout = $cache.fillTimeout -}}{{- end -}}
+{{- $timeError := "storage.nodeCache.fillTimeout must be a positive duration within uint32 seconds" -}}
+{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" $timeout) -}}{{- fail $timeError -}}{{- end -}}
+{{/* dateModify uses Go's duration parser. On error it returns the epoch,
+     so the same check rejects invalid durations and zero. */}}
+{{- $epoch := mustToDate "2006-01-02Z07:00" "1970-01-01Z" -}}
+{{- $duration := (dateModify $timeout $epoch).UnixNano -}}
+{{- if or (le $duration (int64 0)) (gt $duration (int64 4294967295000000000)) -}}{{- fail $timeError -}}{{- end -}}
 {{- if and (hasKey $cache "maxStoreFills") (le (int64 $cache.maxStoreFills) 0) -}}
 {{- fail "storage.nodeCache.maxStoreFills must be a positive integer" -}}
 {{- end -}}
