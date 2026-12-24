@@ -19,6 +19,8 @@ const (
 	actionSnapshotDeselected
 	actionFillFinished
 	actionCopiesChecked
+	actionRemovalFinished
+	actionCopyMissing
 
 	// Work to consider after applying status changes.
 	actionCleanupDue
@@ -27,9 +29,10 @@ const (
 
 // Actions borrow their inputs only until this pass writes status.
 type action struct {
-	kind   actionKind
-	uid    string
-	result *outcome
+	kind    actionKind
+	uid     string
+	result  *outcome
+	missing missingPath
 }
 
 type plannedWork struct {
@@ -37,8 +40,8 @@ type plannedWork struct {
 	waitForStore bool
 }
 
-// Deselections free rows and completed inspections claim them. Handle both
-// before deciding which selected copies still need inspection.
+// Apply results and changes in ownership before choosing work that needs
+// a free row, disk space, or access to the same directory.
 func (c *Controller) evaluate(obj *snapshotv1alpha1.SnapshotNodeCache, now time.Time) []action {
 	var actions []action
 	if c.fill != nil && !cacheGrantMatches(obj, c.fill.snapshot) {
@@ -47,10 +50,12 @@ func (c *Controller) evaluate(obj *snapshotv1alpha1.SnapshotNodeCache, now time.
 	if c.unconfirmed != nil {
 		actions = append(actions, action{kind: actionFillStartUnconfirmed})
 	}
-	for i := range obj.Status.Snapshots {
-		row := &obj.Status.Snapshots[i]
-		if snapshotDeselected(obj, row) {
-			actions = append(actions, action{kind: actionSnapshotDeselected, uid: row.ContentUID})
+	if c.cleaned {
+		for i := range obj.Status.Snapshots {
+			row := &obj.Status.Snapshots[i]
+			if snapshotDeselected(obj, row) {
+				actions = append(actions, action{kind: actionSnapshotDeselected, uid: row.ContentUID})
+			}
 		}
 	}
 	for i := range c.finished {
@@ -61,16 +66,20 @@ func (c *Controller) evaluate(obj *snapshotv1alpha1.SnapshotNodeCache, now time.
 			if result.fill != fillUncertain {
 				actions = append(actions, action{kind: actionFillFinished, result: result})
 			}
+		case opRemove:
+			if result.err == nil {
+				actions = append(actions, action{kind: actionRemovalFinished, result: result})
+			}
 		case opInspect:
 			actions = append(actions, action{kind: actionCopiesChecked, result: result})
 		}
 	}
-
-	if c.local != nil || c.fill != nil {
-		return actions
+	for _, path := range c.view.pendingPaths() {
+		actions = append(actions, action{kind: actionCopyMissing, missing: path})
 	}
+
 	if !c.cleaned {
-		if c.retryDue(cacheCleanKey, now) {
+		if c.local == nil && c.fill == nil && c.retryDue(cacheCleanKey, now) {
 			actions = append(actions, action{kind: actionCleanupDue})
 		}
 		return actions
@@ -88,6 +97,10 @@ func (c *Controller) handleAction(ctx context.Context, next *snapshotv1alpha1.Sn
 		c.onSnapshotDeselected(next, a.uid)
 	case actionFillFinished:
 		c.onFillFinished(next, a.result)
+	case actionRemovalFinished:
+		c.onRemovalFinished(next, a.result)
+	case actionCopyMissing:
+		c.onCopyMissing(next, a.missing)
 	case actionCopiesChecked:
 		for target, found := range a.result.checkedCopies {
 			c.onCopyChecked(next, target, found, now)
@@ -101,24 +114,22 @@ func (c *Controller) handleAction(ctx context.Context, next *snapshotv1alpha1.Sn
 
 // Use one grant and space calculation for the whole inspection batch.
 func (c *Controller) planCopies(next *snapshotv1alpha1.SnapshotNodeCache, work *plannedWork, now time.Time) {
-	// Confirming a lost status reply can start a fill earlier in this pass.
-	if c.fill != nil {
-		return
-	}
-	if checks := c.pendingChecks(next, now); len(checks) > 0 {
-		work.local = &operation{kind: opInspect, targets: checks}
-		return
-	}
-
 	grant, free := c.fillCandidate(next, now)
 	if grant != nil && !c.broker.StoreReady() {
 		// Discovery can still find a local copy while the stores sync.
 		work.waitForStore = true
 		grant = nil
 	}
+
+	if checks := c.nextInspections(next, grant, free, now); len(checks) > 0 {
+		// Pending checks defer the fill for this pass even if a removal wins.
+		work.local = c.chooseInspectionOrRemoval(next, now, checks)
+		return
+	}
+
 	// At capacity, another owner may already have published the shared directory.
 	if grant != nil && free == 0 && sharedRetry(next, grant) {
-		if c.retryDue(grant.ContentUID, now) {
+		if c.local == nil && c.retryDue(grant.ContentUID, now) {
 			target := inspection{
 				purpose:  checkSharedRetry,
 				uid:      grant.ContentUID,
@@ -128,15 +139,49 @@ func (c *Controller) planCopies(next *snapshotv1alpha1.SnapshotNodeCache, work *
 			work.local = &operation{kind: opInspect, targets: []inspection{target}}
 			return
 		}
-		// Other copies can still be inspected while this retry waits.
 		grant = nil
 	}
 
-	if checks := c.discoveryChecks(next, grant, free, now); len(checks) > 0 {
-		work.local = &operation{kind: opInspect, targets: checks}
-		return
+	// Only an unrelated removal can run alongside a new fill.
+	var removal *snapshotv1alpha1.NodeCacheSnapshotStatus
+	if c.local == nil {
+		removal = c.nextRemoval(next, now)
+		if removal != nil {
+			work.local = c.onRemovalDue(next, removal.ContentUID)
+		}
 	}
-	if grant != nil {
+	if grant != nil && canFillAlongside(grant, c.local, removal) {
 		work.fill = c.onFillGranted(next, grant.ContentUID, free)
 	}
+}
+
+func (c *Controller) nextInspections(next *snapshotv1alpha1.SnapshotNodeCache, grant *snapshotv1alpha1.NodeCacheSnapshot,
+	free uint64, now time.Time,
+) []inspection {
+	if c.local != nil {
+		return nil
+	}
+	// During a fill, only pending probes in other directories may run.
+	if checks := c.pendingChecks(next, now); len(checks) > 0 || c.fill != nil {
+		return checks
+	}
+	return c.discoveryChecks(next, grant, free, now)
+}
+
+// Recovery and fresh checks keep priority. A series of timeouts must not prevent a delete.
+func (c *Controller) chooseInspectionOrRemoval(next *snapshotv1alpha1.SnapshotNodeCache, now time.Time, checks []inspection) *operation {
+	inspect := &operation{kind: opInspect, targets: checks}
+	if !c.inspectionTimedOut {
+		return inspect
+	}
+	for _, target := range checks {
+		canYield := target.purpose == discoverCopy || target.purpose == verifyMissingContainer
+		if !canYield || c.retries[target.uid].failures == 0 {
+			return inspect
+		}
+	}
+	if row := c.nextRemoval(next, now); row != nil {
+		return c.onRemovalDue(next, row.ContentUID)
+	}
+	return inspect
 }

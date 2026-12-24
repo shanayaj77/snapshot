@@ -253,7 +253,7 @@ func TestCacheRetryAtCapacityAllowsDiscoveryDuringBackoff(t *testing.T) {
 		h.start()
 		h.call("clean")
 		synctest.Wait()
-		want := []string{grant.ArtifactUID, "first"}
+		want := []string{"first", grant.ArtifactUID}
 		require.Equal(t, want, h.broker.inspected())
 
 		h.edit(func(cache *snapshotv1alpha1.SnapshotNodeCache) { addSelection(cache, "second") })

@@ -81,6 +81,17 @@ func (c *Controller) fillCandidate(next *snapshotv1alpha1.SnapshotNodeCache, now
 	return grant, free
 }
 
+// Only a removal in another directory can overlap a new fill.
+func canFillAlongside(grant *snapshotv1alpha1.NodeCacheSnapshot, local *operation, removal *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+	if local != nil {
+		if local.kind != opRemove {
+			return false
+		}
+		removal = &local.row
+	}
+	return removal == nil || cacheRowArtifactUID(removal) != grant.ArtifactUID
+}
+
 // Record Filling before starting the worker.
 func (c *Controller) onFillGranted(next *snapshotv1alpha1.SnapshotNodeCache, uid string, free uint64) *operation {
 	grant := cacheGrant(next)
@@ -117,7 +128,7 @@ func (c *Controller) onFillFinished(next *snapshotv1alpha1.SnapshotNodeCache, re
 	}
 	switch {
 	case result.fill == fillPublished:
-		// Keep the published bytes accounted even after withdrawal.
+		// A copy that is no longer selected is removed on the next pass.
 		setRow(next, readyRow(*row, op.snapshot.ArtifactUID, result.size))
 		recheckSharedCopies(next, op.snapshot.ArtifactUID)
 	case cacheSelection(next, op.snapshot.ContentUID) == nil:
@@ -334,7 +345,7 @@ func (c *Controller) waitForRemoval(ctx context.Context, op *operation, containe
 
 // Use the last acknowledged sizes. Commit never reads the grant from the API.
 func (c *Controller) checkCapacity(op *operation, size uint64) error {
-	obj := c.current.Load()
+	obj := c.view.object.Load()
 	if obj == nil || obj.UID != op.cacheUID || !cacheGrantMatches(obj, op.snapshot) {
 		op.cancel(errCacheWithdrawn)
 		return errCacheWithdrawn
