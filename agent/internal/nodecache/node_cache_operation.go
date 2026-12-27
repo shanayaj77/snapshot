@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -16,12 +17,29 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// Broker cleans up earlier fills and checks managed copies.
+// FillRequest names what PageBroker copies into the node cache.
+type FillRequest struct {
+	TransactionID, ArtifactUID string
+	Binding                    *snapshotv1alpha1.CheckpointStorageBinding
+	Publications               []snapshotv1alpha1.PublishedContainerArtifact
+	Containers                 []string
+	FreeBytes                  uint64
+	Lifetime                   time.Duration
+}
+
+// Broker owns staging and publication. Abort also succeeds for an unknown transaction.
 type Broker interface {
+	// StoreReady reports that the snapshot stores are known.
+	StoreReady() bool
 	// Clean cancels and removes the fills of an earlier run.
 	Clean(context.Context, string) error
 	// Inspect checks one directory and validates the managed manifests.
 	Inspect(context.Context, string) (CopyStatus, error)
+	// Stage downloads a copy to a private directory and returns its size.
+	Stage(context.Context, FillRequest) (uint64, error)
+	// Commit publishes a staged copy in one step.
+	Commit(context.Context, string) error
+	Abort(context.Context, string) error
 }
 
 type opKind int
@@ -29,6 +47,7 @@ type opKind int
 const (
 	opClean opKind = iota
 	opInspect
+	opFill
 )
 
 // operation is the one piece of disk or PageBroker work that runs now.
@@ -39,23 +58,60 @@ type operation struct {
 
 	// Inspection.
 	targets []inspection
+
+	// Fill.
+	contact            atomic.Int64
+	snapshot           snapshotv1alpha1.NodeCacheSnapshot
+	transactionID      string
+	free               uint64
+	destinationChecked bool
 }
+
+type inspectionPurpose int
+
+const (
+	discoverCopy inspectionPurpose = iota
+	resolveFill
+	checkSharedRetry
+)
 
 // inspection names one copy to look at.
 type inspection struct {
-	uid string
+	uid       string
+	purpose   inspectionPurpose
+	withdrawn bool
 	// snapshot is set while the copy is selected. Its content names the
 	// directory and the containers.
-	snapshot *snapshotv1alpha1.NodeCacheSnapshot
+	snapshot    *snapshotv1alpha1.NodeCacheSnapshot
+	artifactUID string
+	// from is the state of the row when the inspection was planned. The
+	// finding is recorded only while the row still shows it.
+	from snapshotv1alpha1.NodeCacheCopyState
 }
+
+type fillOutcome int
+
+const (
+	// fillUncertain means the worker could not determine whether a copy was published.
+	fillUncertain fillOutcome = iota
+	fillPublished
+	fillFailed
+	fillCancelled
+)
 
 // outcome is what an operation reports to Run.
 type outcome struct {
 	op *operation
-	// err is the failure of a cleanup.
+	// err is the failure of a cleanup or a fill.
 	err error
 	// findings matches the prefix of targets reached before a timeout or cancellation.
 	findings []finding
+
+	// Fill.
+	fill fillOutcome
+	size uint64
+	// A failed abort requires cleanup before the next fill, regardless of outcome.
+	abortFailed bool
 	// at is when the operation ended.
 	at time.Time
 }
@@ -70,7 +126,13 @@ func (c *Controller) startOperation(ctx context.Context, op *operation) {
 	opCtx, cancel := context.WithCancelCause(ctx)
 	op.cancel = cancel
 	op.cacheUID = c.cacheUID
-	c.local = op
+	if op.kind == opFill {
+		op.contact.Store(c.lastRead.UnixNano())
+		c.withdrawn = nil
+		c.fill = op
+	} else {
+		c.local = op
+	}
 	go func() {
 		defer cancel(nil)
 		result := c.runOperation(opCtx, op)
@@ -85,7 +147,7 @@ func (c *Controller) runOperation(ctx context.Context, op *operation) outcome {
 		cleanCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
 		defer cancel()
 		return outcome{err: c.broker.Clean(cleanCtx, uuid.NewString())}
-	default:
+	case opInspect:
 		findings := make([]finding, 0, len(op.targets))
 		for _, target := range op.targets {
 			if ctx.Err() != nil {
@@ -99,13 +161,23 @@ func (c *Controller) runOperation(ctx context.Context, op *operation) outcome {
 			}
 		}
 		return outcome{findings: findings}
+	default:
+		return c.runFill(ctx, op)
 	}
 }
 
 // Release the worker now. The next pass applies its result to the latest object.
 func (c *Controller) onOperationCompleted(ctx context.Context, result outcome) {
 	op := result.op
-	c.local = nil
+	if op.kind == opFill {
+		c.fill = nil
+		if result.abortFailed {
+			// Clean before the next fill, even if the cache object changed.
+			c.cleaned = false
+		}
+	} else {
+		c.local = nil
+	}
 	if op.kind == opClean {
 		c.onCleanupFinished(ctx, result)
 		return
@@ -113,14 +185,19 @@ func (c *Controller) onOperationCompleted(ctx context.Context, result outcome) {
 	if op.cacheUID != c.cacheUID {
 		return
 	}
-	c.settleInspections(ctx, result)
+	if op.kind == opFill && result.fill == fillUncertain && errors.Is(result.err, errCacheWithdrawn) {
+		c.withdrawn = op
+	}
+	if op.kind == opInspect {
+		c.settleInspections(ctx, result)
+	}
 	c.finished = append(c.finished, result)
 }
 
 // Cleanup covers the node even if the cache object changed while it ran.
 func (c *Controller) onCleanupFinished(ctx context.Context, result outcome) {
 	c.cleaned = result.err == nil
-	c.settle(ctx, opClean, cacheCleanKey, result.err, result.at)
+	c.updateRetry(ctx, opClean, cacheCleanKey, result.err, result.at)
 }
 
 // Only update retry times for targets that the worker reached.
@@ -131,7 +208,7 @@ func (c *Controller) settleInspections(ctx context.Context, result outcome) {
 		if found.State.unresolved() {
 			err = cmp.Or(found.err, errCacheUnavailable)
 		}
-		c.settle(ctx, opInspect, target.uid, err, result.at)
+		c.updateRetry(ctx, opInspect, target.uid, err, result.at)
 	}
 }
 
@@ -153,9 +230,9 @@ func operationLabel(kind opKind, key string) string {
 	return "probe/" + key
 }
 
-// settle logs the result of local work. After a failure at the given time, it
+// updateRetry logs the result of local work. After a failure at the given time, it
 // delays the next try.
-func (c *Controller) settle(ctx context.Context, kind opKind, key string, err error, at time.Time) {
+func (c *Controller) updateRetry(ctx context.Context, kind opKind, key string, err error, at time.Time) {
 	retry := c.retries[key]
 	report(ctx, operationLabel(kind, key), err, &retry.lastError)
 	if err == nil {
@@ -184,6 +261,6 @@ func report(ctx context.Context, operation string, err error, lastError *string)
 	log.FromContext(ctx).Info("Node cache operation recovered", "operation", operation)
 }
 
-func (c *Controller) due(key string, now time.Time) bool {
+func (c *Controller) retryDue(key string, now time.Time) bool {
 	return !now.Before(c.retries[key].notBefore)
 }

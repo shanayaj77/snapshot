@@ -6,10 +6,12 @@ package nodecache
 import (
 	"context"
 	"maps"
+	"slices"
 	"sync/atomic"
 	"time"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,12 +19,17 @@ import (
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
+	// cacheHeartbeat bounds silence during a fill, recovery or retry delay.
+	cacheHeartbeat = time.Minute
+	// cacheContactWindow is how long a fill continues without a read of the node cache object.
+	cacheContactWindow = 5 * time.Minute
 	// cacheReadTimeout bounds one API read or status write.
 	cacheReadTimeout = 5 * time.Second
 	// cacheBrokerCallTimeout bounds a PageBroker call other than a fill.
@@ -35,6 +42,10 @@ const (
 	cacheProbeRetryInterval = 5 * time.Second
 	// cacheCleanRetryMax caps the delay between failed startup cleanups.
 	cacheCleanRetryMax = time.Minute
+	// cacheFirstRetryDelay and cacheLaterRetryDelay are the waits after the
+	// first and the second failed fill.
+	cacheFirstRetryDelay = time.Minute
+	cacheLaterRetryDelay = 5 * time.Minute
 	// cacheCleanKey names startup cleanup where the other keys are content UIDs.
 	cacheCleanKey = "/clean"
 )
@@ -45,32 +56,41 @@ type localRetry struct {
 	notBefore time.Time
 }
 
-// Run owns the state for one node.
+// Run owns the state for one node. One fill can run alongside a local operation.
 // Status records progress across restarts. Workers only report results.
 type Controller struct {
-	node    string
-	maxSize resource.Quantity
-	clock   clock.WithTicker
-	client  client.Client
-	dynamic dynamic.Interface
-	broker  Broker
+	node           string
+	maxSize        resource.Quantity
+	attemptTimeout time.Duration
+	clock          clock.WithTicker
+	client         client.Client
+	dynamic        dynamic.Interface
+	events         kubernetes.Interface
+	eventQueue     chan corev1.Event
+	broker         Broker
 
 	// wake reports a change of the object.
 	wake chan struct{}
 	// done carries the results of the running operations.
 	done chan outcome
-	// current holds the last observed node cache object.
+	// current holds the last acknowledged sizes for the fill worker.
 	current atomic.Pointer[snapshotv1alpha1.SnapshotNodeCache]
 
 	// cacheUID is the node cache object that the fields below belong to.
 	cacheUID ktypes.UID
+	// lastRead is the last successful read of the object.
+	lastRead time.Time
 	// cleaned is true when PageBroker holds no fill of an earlier run.
 	cleaned bool
-	// local is the running cleanup or inspection.
-	local *operation
+	// fill and local are the running fill and the running short operation.
+	fill, local *operation
 	// finished holds the results that the status does not show yet.
 	finished []outcome
-	// retries delay failed local work until the next retry.
+	// unconfirmed is a fill whose Filling row was written without a reply.
+	unconfirmed *operation
+	// A withdrawn fill can still publish. Remember it until inspection settles the row.
+	withdrawn *operation
+	// retries delay failed local work separately from fill attempts.
 	retries map[string]localRetry
 	// API reads and writes retry independently of local work.
 	readError, writeError string
@@ -78,22 +98,25 @@ type Controller struct {
 
 // Config holds the settings of the node cache controller.
 type Config struct {
-	NodeName string
-	MaxSize  resource.Quantity
+	NodeName       string
+	MaxSize        resource.Quantity
+	AttemptTimeout time.Duration
 }
 
 // New returns a controller that does nothing until Run.
-func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dynamic.Interface, broker Broker) *Controller {
+func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dynamic.Interface, eventClient kubernetes.Interface, broker Broker) *Controller {
 	c := &Controller{
-		node:    cfg.NodeName,
-		maxSize: cfg.MaxSize.DeepCopy(),
-		clock:   clk,
-		client:  live,
-		dynamic: dynamicClient,
-		broker:  broker,
-		wake:    make(chan struct{}, 1),
-		done:    make(chan outcome, 2),
-		retries: make(map[string]localRetry),
+		node:           cfg.NodeName,
+		maxSize:        cfg.MaxSize.DeepCopy(),
+		attemptTimeout: cfg.AttemptTimeout,
+		clock:          clk,
+		client:         live,
+		dynamic:        dynamicClient,
+		events:         eventClient,
+		broker:         broker,
+		wake:           make(chan struct{}, 1),
+		done:           make(chan outcome, 2),
+		retries:        make(map[string]localRetry),
 	}
 	return c
 }
@@ -121,6 +144,10 @@ func (c *Controller) Run(ctx context.Context) error {
 		return err
 	}
 	defer stopWatch()
+	if c.events != nil {
+		c.eventQueue = make(chan corev1.Event, snapshotv1alpha1.NodeCacheMaxSnapshots)
+		go c.sendEvents(ctx)
+	}
 	for {
 		wait := c.reconcile(ctx)
 		var timer clock.Timer
@@ -134,7 +161,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		case <-c.wake: // The node cache changed.
 		case result := <-c.done: // A worker finished.
 			c.onOperationCompleted(ctx, result)
-		case <-deadline: // A retry is due.
+		case <-deadline: // A retry or heartbeat is due.
 		}
 		if timer != nil {
 			timer.Stop()
@@ -167,14 +194,19 @@ func (c *Controller) startWatch(ctx context.Context) (func(), error) {
 	return factory.Shutdown, nil
 }
 
-// stop gives the running operation a short time to end.
+// stop gives the running operations a short time to end. The next start counts
+// an interrupted fill once.
 func (c *Controller) stop() {
 	limit := time.After(cacheShutdownTimeout)
-	if op := c.local; op != nil {
+	for _, op := range []*operation{c.fill, c.local} {
+		if op == nil {
+			continue
+		}
 		op.cancel(errCacheShutdown)
 		select {
 		case <-c.done:
 		case <-limit:
+			return
 		}
 	}
 }
@@ -191,7 +223,15 @@ func (c *Controller) reconcile(ctx context.Context) time.Duration {
 	if err != nil {
 		return cacheRetryInterval
 	}
-	c.updateCacheView(obj)
+	c.lastRead = c.clock.Now()
+	if c.fill != nil {
+		if c.fill.contactRemaining(c.lastRead) <= 0 {
+			c.fill.cancel(errCacheWithdrawn)
+		} else {
+			c.fill.contact.Store(c.lastRead.UnixNano())
+		}
+	}
+	c.updateCacheView(ctx, obj)
 	for ctx.Err() == nil {
 		// A status write returns the object that the next pass starts from.
 		written, wait := c.reconcileNodeCache(ctx, obj)
@@ -223,20 +263,18 @@ func (c *Controller) writeAndStart(ctx context.Context, obj, next *snapshotv1alp
 	changed, err := c.write(ctx, obj, next, now)
 	report(ctx, "write", err, &c.writeError)
 	if err != nil {
-		c.finished = nil
+		c.keepResultsForRetry(work.fill)
 		return nil, cacheRetryInterval
 	}
 	c.finished = nil
 	if changed {
-		c.updateCacheView(next)
+		c.updateCacheView(ctx, next)
 	}
-	if work.local != nil {
-		c.startOperation(ctx, work.local)
-	}
+	c.startPlannedWork(ctx, work.local, work.fill)
 	if changed {
 		return next, 0
 	}
-	return nil, c.nextWakeDelay(obj, now)
+	return nil, c.nextWakeDelay(obj, now, work.waitForStore)
 }
 
 // A check of the previous directory also expires when the selection changes.
@@ -249,6 +287,32 @@ func snapshotDeselected(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv
 
 func (c *Controller) onSnapshotDeselected(next *snapshotv1alpha1.SnapshotNodeCache, uid string) {
 	dropRow(next, uid)
+}
+
+// Repeat inspections on retry. A lost reply may mean Kubernetes already recorded Filling.
+func (c *Controller) keepResultsForRetry(fill *operation) {
+	c.finished = slices.DeleteFunc(c.finished, func(result outcome) bool {
+		return result.op.kind == opInspect || result.op.kind == opFill && c.superseded(result.op)
+	})
+	c.unconfirmed = fill
+}
+
+// Workers can start once the status confirms the plan.
+func (c *Controller) startPlannedWork(ctx context.Context, local, fill *operation) {
+	if local != nil {
+		c.startOperation(ctx, local)
+	}
+	if fill != nil {
+		c.startOperation(ctx, fill)
+	}
+}
+
+// A new publication can satisfy other selections that share this directory.
+// Recheck them without resetting the retry history of failed attempts.
+func recheckSharedCopies(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) {
+	obj.Status.Snapshots = slices.DeleteFunc(obj.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+		return checkedPending(&row) && row.ArtifactUID == uid
+	})
 }
 
 // read returns nil when the node has no node cache object.
@@ -267,15 +331,20 @@ func (c *Controller) read(ctx context.Context) (*snapshotv1alpha1.SnapshotNodeCa
 }
 
 // updateCacheView records the latest sizes and discards obsolete retry state.
-func (c *Controller) updateCacheView(obj *snapshotv1alpha1.SnapshotNodeCache) {
+func (c *Controller) updateCacheView(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache) {
 	previous := c.current.Load()
 	c.current.Store(obj)
 	var uid ktypes.UID
 	if obj != nil {
 		uid = obj.UID
 	}
+	if c.withdrawn != nil && (uid != c.cacheUID || obj == nil || c.withdrawn.fillingRow(obj) == nil) {
+		c.withdrawn = nil
+	}
 	if uid != c.cacheUID {
 		c.onNodeCacheReplaced(uid)
+	} else if previous != nil && obj != nil {
+		c.emitTransitions(ctx, previous, obj)
 	}
 	if obj == nil {
 		return
@@ -283,9 +352,12 @@ func (c *Controller) updateCacheView(obj *snapshotv1alpha1.SnapshotNodeCache) {
 	c.forgetOldChecks(previous, obj)
 }
 
-// Cleanup still belongs to this node after a replacement or deletion.
+// A replacement or deletion cancels the old grant. Cleanup still belongs to this node.
 func (c *Controller) onNodeCacheReplaced(uid ktypes.UID) {
-	c.cacheUID, c.finished = uid, nil
+	if c.fill != nil {
+		c.onFillWithdrawn()
+	}
+	c.cacheUID, c.finished, c.unconfirmed = uid, nil, nil
 	c.writeError = ""
 	maps.DeleteFunc(c.retries, func(key string, _ localRetry) bool { return key != cacheCleanKey })
 }
@@ -306,7 +378,7 @@ func selectionChanged(previous, current *snapshotv1alpha1.SnapshotNodeCache, uid
 }
 
 // nextWakeDelay returns the time to the earliest deadline, or zero if none is due.
-func (c *Controller) nextWakeDelay(obj *snapshotv1alpha1.SnapshotNodeCache, now time.Time) time.Duration {
+func (c *Controller) nextWakeDelay(obj *snapshotv1alpha1.SnapshotNodeCache, now time.Time, waitForStore bool) time.Duration {
 	var next time.Time
 	by := func(at time.Time) {
 		if at.After(now) && (next.IsZero() || at.Before(next)) {
@@ -318,6 +390,23 @@ func (c *Controller) nextWakeDelay(obj *snapshotv1alpha1.SnapshotNodeCache, now 
 			continue
 		}
 		by(retry.notBefore)
+	}
+	if grant := cacheGrant(obj); grant != nil {
+		row := cacheRow(obj, grant.ContentUID)
+		// A running inspection wakes the controller when it finishes.
+		if waitForStore && c.local == nil {
+			by(now.Add(cacheProbeRetryInterval))
+		}
+		if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending {
+			by(cacheRetryAt(row))
+		}
+		if c.heartbeatAllowed(obj) {
+			last := now
+			if obj.Status.UpdatedAt != nil {
+				last = obj.Status.UpdatedAt.Time
+			}
+			by(last.Add(cacheHeartbeat))
+		}
 	}
 	if next.IsZero() {
 		return 0
