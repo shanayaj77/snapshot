@@ -184,8 +184,9 @@ type NodeCacheSnapshotStatus struct {
 	ContentUID string `json:"contentUID"`
 
 	// ArtifactUID optionally names the physical directory of the copy. Native
-	// copies use contentUID; imports use the artifact handle UID. Recorded when
-	// resolved for Filling, retained for Ready, Removing, and Failed/Missing.
+	// copies use contentUID and imports use the artifact handle UID. Pending can
+	// name a directory checked before the first fill. Filling, Ready, Removing,
+	// and Failed/Missing record the directory of the copy.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=36
 	// +optional
