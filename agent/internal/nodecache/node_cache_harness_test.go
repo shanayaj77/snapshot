@@ -17,12 +17,15 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/util/retry"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,18 +34,23 @@ import (
 )
 
 type fakeCacheCall struct {
-	operation, id string
-	at            time.Time
+	operation, id, uid string
+	at                 time.Time
+	request            FillRequest
 }
 type fakeCacheBroker struct {
-	basePath    string
-	inspect     func(context.Context, string) (CopyStatus, error)
-	now         func() time.Time
-	mu          sync.Mutex
-	history     []fakeCacheCall
-	inspections []string
-	calls       chan fakeCacheCall
-	clean       func(context.Context) error
+	basePath         string
+	inspect          func(context.Context, string) (CopyStatus, error)
+	storeUnavailable bool
+	now              func() time.Time
+	mu               sync.Mutex
+	history          []fakeCacheCall
+	inspections      []string
+	calls            chan fakeCacheCall
+	stage            func(context.Context, FillRequest) (uint64, error)
+	commit           func(context.Context, string) error
+	clean            func(context.Context) error
+	abort            func(context.Context) error
 }
 
 func (b *fakeCacheBroker) record(call fakeCacheCall) {
@@ -67,12 +75,40 @@ func (b *fakeCacheBroker) Clean(ctx context.Context, id string) error {
 	}
 	return nil
 }
+func (b *fakeCacheBroker) Stage(ctx context.Context, r FillRequest) (uint64, error) {
+	b.record(fakeCacheCall{operation: "stage", id: r.TransactionID, uid: r.ArtifactUID, request: r})
+	if b.stage != nil {
+		return b.stage(ctx, r)
+	}
+	if _, err := os.Lstat(filepath.Join(b.basePath, ".delete", r.ArtifactUID)); !errors.Is(err, fs.ErrNotExist) {
+		return 0, errCacheUnavailable
+	}
+	if _, err := os.Lstat(filepath.Join(b.basePath, "artifacts", r.ArtifactUID)); !errors.Is(err, fs.ErrNotExist) {
+		return 0, errCacheConflict
+	}
+	return 10, nil
+}
+func (b *fakeCacheBroker) Commit(ctx context.Context, id string) error {
+	b.record(fakeCacheCall{operation: "commit", id: id})
+	if b.commit != nil {
+		return b.commit(ctx, id)
+	}
+	return nil
+}
+func (b *fakeCacheBroker) Abort(ctx context.Context, id string) error {
+	b.record(fakeCacheCall{operation: "abort", id: id})
+	if b.abort != nil {
+		return b.abort(ctx)
+	}
+	return nil
+}
 
 type cacheHarness struct {
 	stopOnce     sync.Once
 	parent       context.Context
 	progress     chan struct{}
 	queryContext context.Context
+	events       chan *corev1.Event
 	t            *testing.T
 	controller   *Controller
 	client       client.Client
@@ -89,6 +125,10 @@ func grantCacheCopy(obj *snapshotv1alpha1.SnapshotNodeCache, index int) {
 		ContentUID: obj.Spec.Snapshots[index].ContentUID,
 		From:       snapshotv1alpha1.NodeCacheSourceFromStore,
 	}
+}
+
+func withdrawCacheGrant(obj *snapshotv1alpha1.SnapshotNodeCache) {
+	obj.Spec.Source = nil
 }
 
 func cacheFixture(grant bool) (*snapshotv1alpha1.SnapshotNodeCache, *snapshotv1alpha1.PodSnapshotContent) {
@@ -157,12 +197,19 @@ func newCacheHarness(t *testing.T, obj *snapshotv1alpha1.SnapshotNodeCache, cont
 	u["kind"] = "SnapshotNodeCache"
 	h.dynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{snapshotv1alpha1.GroupVersion.WithResource("snapshotnodecaches"): "SnapshotNodeCacheList"}, &unstructured.Unstructured{Object: u})
 	h.broker = &fakeCacheBroker{now: h.clock.Now, calls: make(chan fakeCacheCall, 100)}
+	eventClient := kubefake.NewClientset()
+	h.events = make(chan *corev1.Event, 100)
+	eventClient.PrependReactor("create", "events", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		event := action.(clienttesting.CreateAction).GetObject().(*corev1.Event)
+		h.events <- event.DeepCopy()
+		return false, nil, nil
+	})
 	// Subtest names can contain characters forbidden in an artifact base path.
 	basePath, err := os.MkdirTemp("", "snapshot-node-cache-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(basePath)) })
 	h.broker.basePath = basePath
-	h.controller = New(Config{NodeName: "node-a", MaxSize: resource.MustParse("1Mi")}, h.clock, h.client, h.dynamic, h.broker)
+	h.controller = New(Config{NodeName: "node-a", MaxSize: resource.MustParse("1Mi"), AttemptTimeout: 2 * time.Hour}, h.clock, h.client, h.dynamic, eventClient, h.broker)
 	return h
 }
 func (h *cacheHarness) start() {
@@ -265,12 +312,48 @@ func writeManagedCopy(t *testing.T, basePath, uid, manifestUID, container string
 	return path
 }
 
+func (b *fakeCacheBroker) StoreReady() bool { return !b.storeUnavailable }
+
 func cacheOperations(b *fakeCacheBroker) []string {
 	var result []string
 	for _, call := range b.recorded() {
 		result = append(result, call.operation)
 	}
 	return result
+}
+
+func restartCacheHarness(t *testing.T, old *cacheHarness) *cacheHarness {
+	t.Helper()
+	old.stop()
+	obj := &snapshotv1alpha1.SnapshotNodeCache{}
+	require.NoError(t, old.client.Get(old.queryContext, client.ObjectKey{Name: "node-a"}, obj))
+	h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
+	h.client = old.client
+	h.controller.client = old.client
+	h.broker.basePath = old.broker.basePath
+	h.broker.inspect = old.broker.inspect
+	h.queryContext = old.queryContext
+	h.progress = old.progress
+	h.patches = old.patches
+	h.clock.SetTime(old.clock.Now())
+	return h
+}
+
+func (h *cacheHarness) event(reason string) {
+	h.t.Helper()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case event := <-h.events:
+			if event.Reason == reason {
+				return
+			}
+		case <-deadline.C:
+			h.t.Fatalf("event %s did not arrive", reason)
+			return
+		}
+	}
 }
 
 func (b *fakeCacheBroker) inspected() []string {
