@@ -335,6 +335,14 @@ the artifact handle ([Selecting Copies](#selecting-copies)).
 | `artifacts/<uid>` | The only location a restore can use. |
 | `.delete/<uid>` | An authorized removal awaiting cleanup. Every retry uses this path. |
 
+When the controller checks a selected directory before a fill, it reports a
+valid copy as `Ready`. If the directory is absent or holds an unusable copy,
+it records `Pending` with zero attempts and the directory UID. An inconclusive
+check leaves the entry unset for a retry. The check never replaces files.
+
+When a fill publishes a copy, the controller rechecks other selections that
+were waiting for their first fill in the same directory.
+
 A fill goes like this:
 
 1. The cache controller records `Filling` against the object version that
@@ -639,10 +647,10 @@ status:
 | `status.updatedAt` | time | Time of any status write, including a heartbeat permitted by [Fill Queue](#fill-queue). |
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
 | `status.maxSize` | quantity | The configured size limit. |
-| `status.snapshots` | list, at most 500 entries | One entry for each copy that the node holds or tried to fill, including a copy that is being removed, with `contentUID` as the key. |
+| `status.snapshots` | list, at most 500 entries | One entry per `contentUID` for copies the node has checked, tried to fill, or holds, including copies under removal. |
 | `status.snapshots[].namespace`, `.name` | string | The `PodSnapshot` that the copy is listed under. |
 | `status.snapshots[].contentUID` | string | UID of the `PodSnapshotContent`. |
-| `status.snapshots[].artifactUID` | string, optional, at most 256 characters | Physical directory UID. Native copies use `contentUID`; imports use the artifact handle UID. Recorded when resolved for `Filling`; retained for `Ready`, `Removing`, and `Failed` with reason `Missing`. Other failures can omit it. |
+| `status.snapshots[].artifactUID` | string, optional, at most 256 characters | Physical directory UID. Native copies use `contentUID`; imports use the artifact handle UID. Identifies a directory checked before the first fill or used by a copy in `Filling`, `Ready`, `Removing`, or `Failed` with reason `Missing`. |
 | `status.snapshots[].state` | enum | `Pending` waits for a fill or retry. `Filling` marks an active attempt. `Ready` is available while selected. `Removing` marks removal in progress. `Failed` stops automatic attempts. |
 | `status.snapshots[].lastTransitionTime` | time, optional | When the agent first recorded the current state. Heartbeats and other updates to the same state leave it unchanged. |
 | `status.snapshots[].reason` | enum | Only with `Failed`: `SizeLimit`, `RetriesExhausted`, or `Missing`. |
