@@ -15,6 +15,9 @@
 namespace snapshot::pagebroker::filesystem_storage {
 using Path = std::filesystem::path;
 
+// Resolve a configured root and preserve an empty root for a disabled store or cache.
+Path CanonicalPath(const Path& path);
+
 // A failed query is a storage error, not a full disk.
 uintmax_t AvailableBytes(const Path& filesystem);
 

@@ -730,6 +730,16 @@ Serve(FileDescriptor& listener, Broker& broker, size_t max_concurrent_requests)
   WaitForHandlers(handlers);
 }
 
+bool
+ParseOnOff(std::string_view option, std::string_view input)
+{
+  if (input == kOptionOn)
+    return true;
+  if (input == kOptionOff)
+    return false;
+  throw std::invalid_argument("invalid value for " + std::string(option) + ": " + std::string(input));
+}
+
 size_t
 ParseSize(std::string_view option, std::string_view input, bool allow_zero)
 {
@@ -769,10 +779,7 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
     if (input.empty())
       throw std::invalid_argument("empty value for " + std::string(option));
     if (option == kCustomStorageEngineOption) {
-      if (input != kOptionOn && input != kOptionOff) {
-        throw std::invalid_argument("invalid value for --custom-storage-engine: " + std::string(input));
-      }
-      options.enable_gpu = input == kOptionOn;
+      options.enable_gpu = ParseOnOff(option, input);
     } else if (option == "--max-concurrent-requests") {
       options.max_concurrent_requests = ParseSize(option, input, false);
     } else if (option == "--custom-storage-staging-bytes-per-gpu") {
@@ -787,9 +794,7 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
     } else if (option == kModelStreamerConfigOption) {
       options.model_streamer_config = input;
     } else if (option == kManageNodeCacheOption) {
-      if (input != kOptionOn && input != kOptionOff)
-        throw std::invalid_argument("invalid node cache management mode");
-      options.manage_node_cache = input == kOptionOn;
+      options.manage_node_cache = ParseOnOff(option, input);
     } else if (option == kNodeCacheRootOption || option == kFilesystemStoreRootOption) {
       // Paths are compared lexically against these roots, so a root must be
       // absolute and normalized for that comparison to mean containment.

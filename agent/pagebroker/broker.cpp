@@ -299,7 +299,7 @@ Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engin
     std::optional<S3Config> config, std::chrono::seconds lifetime, model_streamer::settings::Options model_streamer,
     Path node_cache_root, Path filesystem_store_root, unsigned request_store_transactions, bool manage_node_cache)
     : staging_root_(fs::weakly_canonical(std::move(staging_root))),
-      node_cache_(node_cache_root.empty() ? Path{} : fs::weakly_canonical(node_cache_root)),
+      node_cache_(filesystem_storage::CanonicalPath(node_cache_root)),
       gpu_engine_(std::move(gpu_engine))
 {
   // A configuration with no store ID holds only the limits of the stores that requests name.
@@ -311,10 +311,10 @@ Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engin
     // An object store has no filesystem root of its own. The POSIX engine
     // serves the filesystem stores below filesystem_store_root and the
     // checkpoint copies in the node cache.
-    if (!filesystem_store_root.empty() || !node_cache_root.empty())
-      io_engines_.push_back(std::make_unique<PosixCopyEngine>(std::move(filesystem_store_root), std::move(node_cache_root)));
+    if (!filesystem_store_root.empty() || node_cache_.enabled())
+      io_engines_.push_back(std::make_unique<PosixCopyEngine>(filesystem_store_root, node_cache_.root()));
   } else {
-    io_engines_.push_back(std::make_unique<PosixCopyEngine>(std::move(storage_root), std::move(node_cache_root)));
+    io_engines_.push_back(std::make_unique<PosixCopyEngine>(storage_root, node_cache_.root()));
     // Requests that name their S3 storage share one admission limit. A limit of zero refuses them.
     const S3Config limits = config.value_or(S3Config{});
     request_store_resources_ = std::make_shared<TransactionResources>(limits.staging_bytes, request_store_transactions);

@@ -13,11 +13,13 @@
 #include <system_error>
 #include <vector>
 
+#include "tests/file_contents.hpp"
 #include "tests/temporary_directory.hpp"
 #include "transfer/engine/transfer_engine.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
 
 namespace snapshot::pagebroker {
+using test::Contents;
 namespace fs = std::filesystem;
 
 TEST(FilesystemStorageTest, ExclusiveCreationPreservesEveryExistingEntry)
@@ -116,13 +118,6 @@ Publication(const Path& store, const std::string& uid = "content-1", const std::
   StorageBackend destination;
   destination.mutable_filesystem()->set_directory((store / "artifacts" / uid / "containers" / container).string());
   return destination;
-}
-
-std::string
-Contents(const Path& path)
-{
-  std::ifstream input(path, std::ios::binary);
-  return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 }
 }  // namespace
 

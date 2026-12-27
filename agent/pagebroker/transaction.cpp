@@ -140,7 +140,7 @@ Transaction::OwnDirectory(const Path& directory)
 void
 Transaction::RenameStaging(const Path& directory, const Path& destination)
 {
-  if (directory.empty() || directory != transfer_directory_)
+  if (!OwnsDirectory(directory))
     throw std::logic_error("transaction does not own the directory");
   filesystem_storage::RenameWithoutOverwrite(directory, destination);
   transfer_directory_.clear();

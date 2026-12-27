@@ -66,6 +66,18 @@ TEST(DaemonOptionsTest, ManagementRequiresExplicitModeAndCacheRoot)
   EXPECT_TRUE(managed->manage_node_cache);
 }
 
+TEST(DaemonOptionsTest, CacheManagementAndCustomStorageUseIndependentSwitches)
+{
+  EXPECT_FALSE(Parse({"--custom-storage-engine", "yes"}));
+  for (const bool managed : {false, true}) {
+    const auto options = Parse({"--node-cache-root", "/cache", "--manage-node-cache", managed ? "on" : "off",
+        "--custom-storage-engine", managed ? "off" : "on"});
+    ASSERT_TRUE(options);
+    EXPECT_EQ(options->manage_node_cache, managed);
+    EXPECT_EQ(options->enable_gpu, !managed);
+  }
+}
+
 TEST(DaemonOptionsTest, NodeCacheRootIsOptionalAndAbsolute)
 {
   auto options = Parse({});

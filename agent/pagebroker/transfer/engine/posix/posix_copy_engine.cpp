@@ -12,21 +12,11 @@
 namespace snapshot::pagebroker {
 namespace fs = std::filesystem;
 
-namespace {
-Path
-CanonicalPath(Path path)
+PosixCopyEngine::PosixCopyEngine(const Path& storage_root, Path node_cache_root)
+    : storage_root_(filesystem_storage::CanonicalPath(storage_root)), node_cache_root_(std::move(node_cache_root))
 {
-  return path.empty() ? Path{} : fs::weakly_canonical(std::move(path));
-}
-}  // namespace
-
-PosixCopyEngine::PosixCopyEngine(Path storage_root, Path node_cache_root)
-    : storage_root_(CanonicalPath(std::move(storage_root)))
-{
-  if (!node_cache_root.empty()) {
-    node_cache_root_ = CanonicalPath(std::move(node_cache_root));
+  if (!node_cache_root_.empty())
     node_cache_artifacts_ = node_cache_root_ / kArtifactsDirectory;
-  }
 }
 
 const Path&

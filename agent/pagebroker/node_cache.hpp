@@ -43,6 +43,7 @@ class NodeCache {
  public:
   // An empty root means that the daemon has no node cache.
   explicit NodeCache(Path root);
+  const Path& root() const { return root_; }
   void StartRecovery();
   bool RecoveringFills() const { return recovering_fills_.load(); }
   void CheckFillAvailable(const std::string& content_uid) const;

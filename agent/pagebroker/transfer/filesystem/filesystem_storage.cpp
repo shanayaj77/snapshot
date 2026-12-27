@@ -160,6 +160,12 @@ ReplaceDirectory(const Path& from, const Path& to)
 }
 }  // namespace
 
+Path
+CanonicalPath(const Path& path)
+{
+  return path.empty() ? Path{} : fs::weakly_canonical(path);
+}
+
 // A failed query is a storage error, not a full disk.
 uintmax_t
 AvailableBytes(const Path& filesystem)

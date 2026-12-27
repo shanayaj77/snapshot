@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tests/broker_transfer_fixture.hpp"
+#include "tests/file_contents.hpp"
 #include "transfer/engine/model_streamer/model_streamer_transfer_engine.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
 
@@ -10,19 +11,13 @@
 #include <unistd.h>
 #include <future>
 #include <initializer_list>
-#include <iterator>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
 
 namespace snapshot::pagebroker {
+using test::Contents;
 namespace {
-std::string
-Contents(const Path& path)
-{
-  std::ifstream input(path, std::ios::binary);
-  return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-}
 PublishedArtifact S3Publication()
 {
   PublishedArtifact artifact;
@@ -247,6 +242,24 @@ TEST_F(BrokerNodeCacheFillTest, CommitPublishesAllContainersTogether)
   EXPECT_EQ(Contents(published_ / "containers/sidecar/pages.img"), "sidecar");
   EXPECT_TRUE(fs::is_empty(fills_));
   EXPECT_TRUE(broker_.HandleRequest(request).has_commit_complete());
+}
+
+TEST_F(BrokerNodeCacheFillTest, FillAndRestoreShareTheResolvedCacheRoot)
+{
+  const auto alias = root_.path() / "cache-link";
+  fs::create_directory_symlink(cache_, alias);
+  Broker broker(staging_ / "alias", storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, alias);
+  fs::remove(alias);
+
+  auto fill = Fill({{"main", Publish("main")}});
+  ASSERT_TRUE(broker.HandleRequest(fill).has_fill_node_cache_complete());
+  fill.mutable_commit();
+  ASSERT_TRUE(broker.HandleRequest(fill).has_commit_complete());
+
+  auto request = RequestFor("restore-copy");
+  auto* restore = request.mutable_direct_restore();
+  test::Configure(restore->mutable_source(), restore->mutable_io_engine(), published_ / "containers/main");
+  EXPECT_TRUE(broker.HandleRequest(request).has_direct_restore_ready());
 }
 
 TEST_F(BrokerNodeCacheFillTest, SizeLimitRejectsTheCombinedSizeBeforeCreatingAFill)
