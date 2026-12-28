@@ -359,7 +359,8 @@ func TestSnapshotNodeCacheTimeoutRetriesWithAFreshList(t *testing.T) {
 
 type holderTimerQueue struct {
 	workqueue.TypedRateLimitingInterface[ctrl.Request]
-	checks []time.Duration
+	checks  []time.Duration
+	delayed []ctrl.Request
 }
 
 func (q *holderTimerQueue) AddAfter(key ctrl.Request, delay time.Duration) {
@@ -367,6 +368,7 @@ func (q *holderTimerQueue) AddAfter(key ctrl.Request, delay time.Duration) {
 		q.checks = append(q.checks, delay)
 		return
 	}
+	q.delayed = append(q.delayed, key)
 	q.TypedRateLimitingInterface.AddAfter(key, delay)
 }
 
@@ -804,33 +806,30 @@ func TestSnapshotNodeCacheLateGrantIsCountedBeforeDispatch(t *testing.T) {
 	require.Equal(t, map[string]string{"w": "uid-c1", "y": "uid-c1"}, storedGrants(t, live), "observe the new holder before admitting A")
 }
 
-func TestSnapshotNodeCacheDispatchFailureUsesControllerBackoffOnce(t *testing.T) {
-	backing := nodeCacheClient(t, grantObjects(queuedNode{name: "a", notReady: true})...).Build()
+func TestSnapshotNodeCacheDispatchFailureLeavesRetryToController(t *testing.T) {
 	failure := apierrors.NewTimeoutError("grant reply lost", 1)
-	fail := false
-	cl := interceptor.NewClient(backing, interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-		if fail {
+	cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a"})...).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
 			return failure
-		}
-		return cl.Update(ctx, obj, opts...)
-	}})
+		},
+	}).Build()
 	r, q := nodeCacheWorker(t, cl, 1)
-	_, err := selectAndDispatch(t.Context(), r)
+	timer := &holderTimerQueue{TypedRateLimitingInterface: q}
+	r.workQueue = timer
+	_, err := r.Reconcile(t.Context(), nodeCacheRequest(nodeCacheSchedulingWork, "a"))
 	require.NoError(t, err)
-	node := cacheNode("a", nil)
-	require.NoError(t, backing.Get(t.Context(), client.ObjectKey{Name: "a"}, &node))
-	node.Status.Conditions[0].Status = corev1.ConditionTrue
-	require.NoError(t, backing.Status().Update(t.Context(), &node))
-	fail = true
-	request := nodeCacheRequest(nodeCacheSchedulingWork, "a")
-	_, err = r.Reconcile(t.Context(), request)
-	require.NoError(t, err)
-	request = nodeCacheDispatch
-	_, err = r.Reconcile(t.Context(), request)
+	require.Equal(t, 1, q.Len())
+	request, stopped := q.Get()
+	require.False(t, stopped)
+	require.Equal(t, nodeCacheDispatch, request)
+	result, err := r.Reconcile(t.Context(), request)
+	q.Done(request)
 	require.ErrorIs(t, err, failure)
-	require.Zero(t, q.NumRequeues(request), "the worker must leave the current request's retry to controller-runtime")
-	q.AddRateLimited(request)
-	require.Equal(t, 1, q.NumRequeues(request))
+	require.Zero(t, result)
+	require.Zero(t, q.Len())
+	require.Zero(t, q.NumRequeues(request))
+	require.Empty(t, timer.delayed)
+	require.Empty(t, timer.checks)
 }
 
 func TestSnapshotNodeCacheBroadSelectionProcessesEachNodeOnce(t *testing.T) {
@@ -1243,7 +1242,11 @@ func TestNodeCacheRejectedGrantBacksOffAcrossEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var attempts, lists int
 		refused := apierrors.NewBadRequest("grant refused")
-		cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a"})...).WithInterceptorFuncs(interceptor.Funcs{
+		// Dispatch releases the completed c1, then tries to grant c2 on the same cache.
+		objects := grantObjects(queuedNode{name: "a", source: "c1", states: map[string]snapshotv1alpha1.NodeCacheCopyState{
+			"c1": snapshotv1alpha1.NodeCacheCopyReady,
+		}})
+		cl := nodeCacheClient(t, objects...).WithInterceptorFuncs(interceptor.Funcs{
 			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 				if _, ok := list.(*snapshotv1alpha1.SnapshotNodeCacheList); ok && len(opts) > 0 {
 					lists++
@@ -1251,14 +1254,27 @@ func TestNodeCacheRejectedGrantBacksOffAcrossEvents(t *testing.T) {
 				return c.List(ctx, list, opts...)
 			},
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				if obj.(*snapshotv1alpha1.SnapshotNodeCache).Spec.Source != nil {
+				if source := obj.(*snapshotv1alpha1.SnapshotNodeCache).Spec.Source; source != nil {
+					require.Equal(t, "uid-c2", source.ContentUID)
 					attempts++
 					return refused
 				}
 				return c.Update(ctx, obj, opts...)
 			},
 		}).Build()
+		stale, err := getNodeCache(t, cl, "a")
+		require.NoError(t, err)
 		r := nodeCacheReconciler(cl, 1)
+		showOldSource := false
+		r.Client = interceptor.NewClient(cl, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && showOldSource {
+					stale.DeepCopyInto(cache)
+					return nil
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
 		start := time.Now()
 		r.Now = func() time.Time { return nodeCacheNow.Add(time.Since(start)) }
 		q := priorityqueue.New[ctrl.Request]("")
@@ -1288,10 +1304,18 @@ func TestNodeCacheRejectedGrantBacksOffAcrossEvents(t *testing.T) {
 			require.Equal(t, i+1, attempts)
 			time.Sleep(time.Duration(seconds)*time.Second - time.Millisecond)
 			drain()
-			// A watch echo and full selection must respect the original deadline.
+			// First observe c1, then its removal. Neither can shorten the delay.
+			showOldSource = true
 			q.Add(nodeCacheRequest(nodeCacheSchedulingWork, "a"))
-			q.Add(nodeCachePass)
 			drain()
+			if i == 0 {
+				showOldSource = false
+				q.Add(nodeCacheRequest(nodeCacheSchedulingWork, "a"))
+				q.Add(nodeCachePass)
+				drain()
+			}
+			// On later retries the informer is still behind at the deadline.
+			// The delayed request must make progress without another watch event.
 			require.Equal(t, i+1, attempts)
 			require.LessOrEqual(t, lists, 3*(i+1))
 			time.Sleep(time.Millisecond)
@@ -1302,7 +1326,7 @@ func TestNodeCacheRejectedGrantBacksOffAcrossEvents(t *testing.T) {
 }
 
 func TestNodeCacheGrantRetryResets(t *testing.T) {
-	for _, reset := range []string{"success", "replacement", "not ready", "deletion"} {
+	for _, reset := range []string{"success", "live grant", "replacement", "not ready", "deletion"} {
 		t.Run(reset, func(t *testing.T) {
 			ctx := t.Context()
 			deny := true
@@ -1324,6 +1348,26 @@ func TestNodeCacheGrantRetryResets(t *testing.T) {
 			switch reset {
 			case "success":
 				r.Now = func() time.Time { return nodeCacheNow.Add(time.Second) }
+			case "live grant":
+				// A failed deadline read must leave the retry intact. The next
+				// read confirms a grant that arrived independently.
+				r.Now = func() time.Time { return nodeCacheNow.Add(time.Second) }
+				request := nodeCacheRequest(nodeCacheSchedulingWork, "a")
+				failure := errors.New("live cache read failed")
+				r.NonCacheReadClient = interceptor.NewClient(cl, interceptor.Funcs{
+					Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+						return failure
+					},
+				})
+				_, err = r.Reconcile(ctx, request)
+				require.ErrorIs(t, err, failure)
+				require.Contains(t, r.grantRetries, "a")
+				cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: "uid-c1", From: snapshotv1alpha1.NodeCacheSourceFromStore}
+				require.NoError(t, cl.Update(ctx, cache))
+				r.NonCacheReadClient = cl
+				_, err = r.Reconcile(ctx, request)
+				require.NoError(t, err)
+				require.Empty(t, r.grantRetries)
 			case "replacement", "deletion":
 				require.NoError(t, cl.Delete(ctx, cache))
 				if reset == "replacement" {
@@ -1370,4 +1414,55 @@ func TestNodeCacheInvalidImportKeepsSelectionInterval(t *testing.T) {
 			require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "model", "c1", "p")}, cache.Spec.Snapshots)
 		}
 	}
+}
+
+func TestNodeCacheLateGrantAfterLeaderChangeBlocksNewFills(t *testing.T) {
+	ctx := t.Context()
+	objects := grantObjects(
+		queuedNode{name: "a", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c2": snapshotv1alpha1.NodeCacheCopyReady}},
+		queuedNode{name: "b", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c1": snapshotv1alpha1.NodeCacheCopyReady}},
+		queuedNode{name: "c"},
+	)
+	for _, obj := range objects {
+		if content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok {
+			content.Spec.Storage = &snapshotv1alpha1.CheckpointStorageBinding{SnapshotStoreName: "store-" + content.Name}
+		}
+	}
+	cl := nodeCacheClient(t, objects...).Build()
+	late, err := getNodeCache(t, cl, "a")
+	require.NoError(t, err)
+	late.Spec.Source = &snapshotv1alpha1.NodeCacheSource{
+		ContentUID: "uid-c1", From: snapshotv1alpha1.NodeCacheSourceFromStore, GrantedAt: &metav1.Time{Time: nodeCacheNow},
+	}
+
+	// The new leader grants B before the old leader's write for A arrives.
+	r := nodeCacheReconciler(cl, 1)
+	_, err = r.Reconcile(ctx, nodeCacheRequest(nodeCacheSchedulingWork, "b"))
+	require.NoError(t, err)
+	_, err = r.Reconcile(ctx, nodeCacheDispatch)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"b": "uid-c2"}, storedGrants(t, cl))
+	require.NoError(t, cl.Update(ctx, late))
+
+	// A restart must count both live grants and leave C waiting.
+	r = nodeCacheReconciler(cl, 1)
+	_, err = selectAndDispatch(ctx, r)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"a": "uid-c1", "b": "uid-c2"}, storedGrants(t, cl))
+	complete := func(name string) {
+		t.Helper()
+		cache, err := getNodeCache(t, cl, name)
+		require.NoError(t, err)
+		require.NotNil(t, cache.Spec.Source)
+		cache.Status.Snapshots = append(cache.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{
+			ContentUID: cache.Spec.Source.ContentUID, State: snapshotv1alpha1.NodeCacheCopyReady,
+		})
+		require.NoError(t, cl.Status().Update(ctx, cache))
+		_, err = r.Reconcile(ctx, nodeCacheDispatch)
+		require.NoError(t, err)
+	}
+	complete("a")
+	require.Equal(t, map[string]string{"b": "uid-c2"}, storedGrants(t, cl))
+	complete("b")
+	require.Equal(t, map[string]string{"c": "uid-c1"}, storedGrants(t, cl))
 }

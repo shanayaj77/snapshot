@@ -115,11 +115,13 @@ func (r *SnapshotNodeCacheReconciler) grantDelayed(name string) bool {
 }
 
 func (r *SnapshotNodeCacheReconciler) updateEligibility(name string, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache) {
-	eligible := cache != nil && node != nil && nextFillIndex(cache, nodeIsReady(node)) >= 0
+	ready := node != nil && nodeIsReady(node)
+	eligible := cache != nil && nextFillIndex(cache, ready) >= 0
 	if retry, ok := r.grantRetries[name]; ok {
-		// The informer can still show the source we just withdrew.
-		staleSource := cache != nil && cache.Spec.Source != nil && retry.failures == 0
-		if cache == nil || cache.UID != retry.uid || (!eligible && !staleSource) {
+		// After releasing one copy and failing to grant the next, the
+		// informer may still show the old grant. Only a live read confirms it.
+		if cache == nil || cache.UID != retry.uid || !cache.DeletionTimestamp.IsZero() ||
+			!ready || (!eligible && cache.Spec.Source == nil) {
 			delete(r.grantRetries, name)
 		}
 	}
@@ -136,8 +138,10 @@ func (r *SnapshotNodeCacheReconciler) refreshNodeScheduling(ctx context.Context,
 	}
 	cache := &snapshotv1alpha1.SnapshotNodeCache{}
 	var reader client.Reader = r.Client
-	// A delayed retry can be the last wakeup after a source withdrawal.
-	if retry, ok := r.grantRetries[name]; ok && retry.failures == 0 && !r.Now().Before(retry.until) {
+	// The deadline may be the last wakeup if the informer is behind.
+	retry, delayed := r.grantRetries[name]
+	checkLive := delayed && !r.Now().Before(retry.until)
+	if checkLive {
 		reader = r.NonCacheReadClient
 	}
 	if err := reader.Get(ctx, client.ObjectKey{Name: name}, cache); err != nil {
@@ -145,6 +149,8 @@ func (r *SnapshotNodeCacheReconciler) refreshNodeScheduling(ctx context.Context,
 			return err
 		}
 		cache = nil
+	} else if checkLive && cache.Spec.Source != nil {
+		delete(r.grantRetries, name)
 	}
 	if node == nil && cache != nil && cache.DeletionTimestamp.IsZero() {
 		r.enqueueNodeCache(nodeCacheRequest(nodeCacheNodeWork, name))

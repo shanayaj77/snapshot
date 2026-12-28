@@ -193,7 +193,7 @@ storage:
   # one is there. See docs/operate/configure-storage.md.
   nodeCache:
     enabled: false
-    # Omit maxSize for manual copies only. A positive quantity enables policy fills.
+    # Omit maxSize for manual copies. This chart cannot start managed fills yet.
     maxSize: null
     maxStoreFills: 2
     # Directory on the node, for example on a local NVMe filesystem. The same

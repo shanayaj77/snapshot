@@ -165,6 +165,25 @@ tests:
       - failedTemplate:
           errorPattern: "storage.nodeCache.path must be an absolute path"
 
+  - it: refuses managed fills until the agent and PageBroker can perform them
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 10Gi
+    asserts:
+      - failedTemplate:
+          errorPattern: "storage.nodeCache.maxSize requires managed fills"
+
+---
+# Test the operator templates separately until the agent can perform fills.
+suite: node cache coordinator
+templates:
+  - templates/operator-deployment.yaml
+  - templates/operator-rbac.yaml
+release:
+  name: snapshot
+  namespace: storage-ns
+tests:
   - it: leaves the coordinator off by default
     template: templates/operator-deployment.yaml
     asserts: &noFillFlag
