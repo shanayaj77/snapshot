@@ -95,7 +95,7 @@ func preparePolicies(
 }
 
 // A nil spec means no policy selects the node. An empty spec still needs a cache.
-func selectNodeSnapshots(node *corev1.Node, policies []preparedPolicy) *snapshotv1alpha1.SnapshotNodeCacheSpec {
+func selectNodeSnapshots(node *corev1.Node, policies []preparedPolicy, current *snapshotv1alpha1.SnapshotNodeCache) *snapshotv1alpha1.SnapshotNodeCacheSpec {
 	if node == nil {
 		return nil
 	}
@@ -131,6 +131,8 @@ func selectNodeSnapshots(node *corev1.Node, policies []preparedPolicy) *snapshot
 		}
 	}
 	if spec != nil {
+		// Only copies with a known directory count toward the per-node limit.
+		retainKnownDirectories(spec, current)
 		sortAndLimitSnapshots(spec)
 	}
 	return spec
@@ -167,20 +169,19 @@ func selectPolicySnapshots(
 // Keep the last known directory while a selected import has an invalid handle.
 // Unknown new copies wait for a valid handle. Other selections can still change.
 func retainKnownDirectories(desired *snapshotv1alpha1.SnapshotNodeCacheSpec, current *snapshotv1alpha1.SnapshotNodeCache) {
-	if desired == nil {
-		return
-	}
+	type identity struct{ uid, name string }
+	var known map[identity]string
 	entries := desired.Snapshots[:0]
 	for _, entry := range desired.Snapshots {
 		if entry.ArtifactUID == "" {
-			if current != nil {
+			// Index the previous selection only when an import needs it.
+			if known == nil && current != nil {
+				known = make(map[identity]string, len(current.Spec.Snapshots))
 				for _, old := range current.Spec.Snapshots {
-					if old.ContentUID == entry.ContentUID && old.ContentName == entry.ContentName {
-						entry.ArtifactUID = old.ArtifactUID
-						break
-					}
+					known[identity{old.ContentUID, old.ContentName}] = old.ArtifactUID
 				}
 			}
+			entry.ArtifactUID = known[identity{entry.ContentUID, entry.ContentName}]
 			if entry.ArtifactUID == "" {
 				continue
 			}

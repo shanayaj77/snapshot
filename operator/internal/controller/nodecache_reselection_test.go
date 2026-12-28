@@ -11,6 +11,7 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -96,4 +97,91 @@ func TestSnapshotNodeCacheReselectionKeepsCapAndOverflow(t *testing.T) {
 	require.Equal(t, int32(1), stored.Spec.UnlistedSnapshotCount)
 	require.Equal(t, "uid-copy-000", stored.Spec.Snapshots[0].ContentUID)
 	require.Equal(t, replacement.UID, stored.UID)
+}
+
+func TestNodeCacheImportSelectionLimit(t *testing.T) {
+	const limit = snapshotv1alpha1.NodeCacheMaxSnapshots
+	for _, tc := range []struct {
+		name                        string
+		unresolved, valid, overflow int
+	}{
+		{"last valid copy keeps its grant", 1, limit, 0},
+		{"unresolved imports cannot crowd out all copies", limit, 1, 0},
+		{"only valid copies count toward overflow", 1, limit + 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := cacheNode("n1", nil)
+			policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+			objects := []client.Object{&node, &policy}
+			for i := range tc.unresolved {
+				name := fmt.Sprintf("bad-%03d", i)
+				snapshot := boundSnapshot("team-a", name, name, nil)
+				content := readyContent(name)
+				content.Spec.Source = nil
+				objects = append(objects, &snapshot, &content)
+			}
+			var want []snapshotv1alpha1.NodeCacheSnapshot
+			for i := range tc.valid {
+				name := fmt.Sprintf("copy-%03d", i)
+				snapshot := boundSnapshot("team-a", name, name, nil)
+				content := readyContent(name)
+				objects = append(objects, &snapshot, &content)
+				if i < limit {
+					want = append(want, cacheEntry("team-a", name, name, "p"))
+				}
+			}
+			alias := boundSnapshot("team-a", "second-name", "copy-000", nil)
+			last := want[len(want)-1]
+			grant := &snapshotv1alpha1.NodeCacheSource{ContentUID: last.ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			cache := &snapshotv1alpha1.SnapshotNodeCache{
+				ObjectMeta: metav1.ObjectMeta{Name: node.Name},
+				Spec:       snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{last}, Source: grant},
+			}
+			objects = append(objects, &alias, cache)
+			for _, request := range []ctrl.Request{nodeCachePass, nodeCacheRequest(nodeCacheNodeWork, node.Name)} {
+				cl := nodeCacheClient(t, objects...).Build()
+				_, err := reselectionReconciler(cl).Reconcile(t.Context(), request)
+				require.NoError(t, err)
+				got, err := getNodeCache(t, cl, node.Name)
+				require.NoError(t, err)
+				require.EqualValues(t, tc.overflow, got.Spec.UnlistedSnapshotCount)
+				require.Equal(t, want, got.Spec.Snapshots)
+				require.Equal(t, grant, got.Spec.Source)
+			}
+		})
+	}
+}
+
+func TestNodeCacheImportUsesOnlyTheNodesKnownDirectory(t *testing.T) {
+	a, b := cacheNode("a", nil), cacheNode("b", nil)
+	policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+	snapshot := boundSnapshot("team-a", "import", "c1", nil)
+	imported := readyContent("c1")
+	imported.Spec.Source = nil
+	known := cacheEntry("team-a", "import", "c1", "p")
+	known.ArtifactUID = "original"
+	cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: a.Name}}
+	cache.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{known}
+	cl := nodeCacheClient(t, &a, &b, &policy, &snapshot, &imported, cache).Build()
+	r := reselectionReconciler(cl)
+	_, err := r.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	first, err := getNodeCache(t, cl, a.Name)
+	require.NoError(t, err)
+	require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{known}, first.Spec.Snapshots)
+	second, err := getNodeCache(t, cl, b.Name)
+	require.NoError(t, err)
+	require.Empty(t, second.Spec.Snapshots)
+
+	imported.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{
+		{ContainerName: "main", ArtifactHandle: "artifacts/original/containers/main"},
+	}}
+	require.NoError(t, cl.Update(t.Context(), &imported))
+	_, err = r.Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	for _, name := range []string{a.Name, b.Name} {
+		got, err := getNodeCache(t, cl, name)
+		require.NoError(t, err)
+		require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{known}, got.Spec.Snapshots)
+	}
 }

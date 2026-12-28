@@ -185,8 +185,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileNode(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	desired := selectNodeSnapshots(node, policies)
-	retainKnownDirectories(desired, cache)
+	desired := selectNodeSnapshots(node, policies, cache)
 	return r.writeSelection(ctx, name, node, cache, desired)
 }
 
