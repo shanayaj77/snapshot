@@ -24,6 +24,64 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type InspectNodeCacheCopyComplete_State int32
+
+const (
+	InspectNodeCacheCopyComplete_UNSPECIFIED InspectNodeCacheCopyComplete_State = 0
+	InspectNodeCacheCopyComplete_ABSENT      InspectNodeCacheCopyComplete_State = 1
+	InspectNodeCacheCopyComplete_REMOVING    InspectNodeCacheCopyComplete_State = 2
+	InspectNodeCacheCopyComplete_PRESENT     InspectNodeCacheCopyComplete_State = 3 // Presence probe only. Does not establish ownership.
+	InspectNodeCacheCopyComplete_UNMANAGED   InspectNodeCacheCopyComplete_State = 4
+	InspectNodeCacheCopyComplete_MANAGED     InspectNodeCacheCopyComplete_State = 5 // The agent still validates the manifests before recovery.
+)
+
+// Enum value maps for InspectNodeCacheCopyComplete_State.
+var (
+	InspectNodeCacheCopyComplete_State_name = map[int32]string{
+		0: "UNSPECIFIED",
+		1: "ABSENT",
+		2: "REMOVING",
+		3: "PRESENT",
+		4: "UNMANAGED",
+		5: "MANAGED",
+	}
+	InspectNodeCacheCopyComplete_State_value = map[string]int32{
+		"UNSPECIFIED": 0,
+		"ABSENT":      1,
+		"REMOVING":    2,
+		"PRESENT":     3,
+		"UNMANAGED":   4,
+		"MANAGED":     5,
+	}
+)
+
+func (x InspectNodeCacheCopyComplete_State) Enum() *InspectNodeCacheCopyComplete_State {
+	p := new(InspectNodeCacheCopyComplete_State)
+	*p = x
+	return p
+}
+
+func (x InspectNodeCacheCopyComplete_State) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (InspectNodeCacheCopyComplete_State) Descriptor() protoreflect.EnumDescriptor {
+	return file_v1_pagebroker_proto_enumTypes[0].Descriptor()
+}
+
+func (InspectNodeCacheCopyComplete_State) Type() protoreflect.EnumType {
+	return &file_v1_pagebroker_proto_enumTypes[0]
+}
+
+func (x InspectNodeCacheCopyComplete_State) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use InspectNodeCacheCopyComplete_State.Descriptor instead.
+func (InspectNodeCacheCopyComplete_State) EnumDescriptor() ([]byte, []int) {
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{24, 0}
+}
+
 type Failure_Code int32
 
 const (
@@ -35,13 +93,15 @@ const (
 	Failure_TRANSACTION_NOT_FOUND Failure_Code = 2
 	// The transaction ID or checkpoint destination conflicts with an existing transaction or output.
 	Failure_TRANSACTION_CONFLICT Failure_Code = 3
-	// Tmpfs staging lacks space. PageBroker did not create staging for this request.
+	// Staging admission was refused, or staging/cache disk space ran out, possibly after work started.
+	// Policy cache size refusal uses NODE_CACHE_SIZE_LIMIT.
 	Failure_INSUFFICIENT_STORAGE Failure_Code = 4
 	// Storage I/O failed. The caller may Abort the transaction before retrying with a new transaction ID.
 	Failure_STORAGE_ERROR Failure_Code = 5
-	// The operation failed or was cancelled. Abort the transaction before retrying.
+	// The operation failed. Abort the transaction before retrying; cleanup may require another attempt.
 	Failure_INTERNAL_ERROR Failure_Code = 6
-	// PageBroker is stopping or its GPU handler budget is full. No operation started.
+	// PageBroker is stopping, busy, or performing cache maintenance. Explicit fill cancellation
+	// and maintenance can return this after work starts. Expiry uses TRANSACTION_EXPIRED.
 	Failure_UNAVAILABLE Failure_Code = 7
 	// Storage extensions use 20+ to avoid the CUDA workstream's failure codes.
 	Failure_STORE_MISMATCH       Failure_Code = 20 // Descriptor/target names another configured store; no storage I/O.
@@ -53,7 +113,9 @@ const (
 	Failure_OUTCOME_UNKNOWN      Failure_Code = 26 // Cannot establish publication outcome; never authorizes process replay.
 	// The fixed deadline passed while PageBroker still remembers the transaction; no new storage operations
 	// start. Unknown or reaped transactions return TRANSACTION_NOT_FOUND.
-	Failure_TRANSACTION_EXPIRED Failure_Code = 27
+	Failure_TRANSACTION_EXPIRED    Failure_Code = 27
+	Failure_NODE_CACHE_SIZE_LIMIT  Failure_Code = 28 // The copy does not fit under the policy cache size limit.
+	Failure_NODE_CACHE_COPY_IN_USE Failure_Code = 29 // A restore or fill is reading the copy.
 )
 
 // Enum value maps for Failure_Code.
@@ -75,24 +137,28 @@ var (
 		25: "UNSUPPORTED_ARTIFACT",
 		26: "OUTCOME_UNKNOWN",
 		27: "TRANSACTION_EXPIRED",
+		28: "NODE_CACHE_SIZE_LIMIT",
+		29: "NODE_CACHE_COPY_IN_USE",
 	}
 	Failure_Code_value = map[string]int32{
-		"UNSPECIFIED":           0,
-		"INVALID_REQUEST":       1,
-		"TRANSACTION_NOT_FOUND": 2,
-		"TRANSACTION_CONFLICT":  3,
-		"INSUFFICIENT_STORAGE":  4,
-		"STORAGE_ERROR":         5,
-		"INTERNAL_ERROR":        6,
-		"UNAVAILABLE":           7,
-		"STORE_MISMATCH":        20,
-		"ACCESS_DENIED":         21,
-		"STORAGE_UNAVAILABLE":   22,
-		"ARTIFACT_NOT_FOUND":    23,
-		"ARTIFACT_CORRUPT":      24,
-		"UNSUPPORTED_ARTIFACT":  25,
-		"OUTCOME_UNKNOWN":       26,
-		"TRANSACTION_EXPIRED":   27,
+		"UNSPECIFIED":            0,
+		"INVALID_REQUEST":        1,
+		"TRANSACTION_NOT_FOUND":  2,
+		"TRANSACTION_CONFLICT":   3,
+		"INSUFFICIENT_STORAGE":   4,
+		"STORAGE_ERROR":          5,
+		"INTERNAL_ERROR":         6,
+		"UNAVAILABLE":            7,
+		"STORE_MISMATCH":         20,
+		"ACCESS_DENIED":          21,
+		"STORAGE_UNAVAILABLE":    22,
+		"ARTIFACT_NOT_FOUND":     23,
+		"ARTIFACT_CORRUPT":       24,
+		"UNSUPPORTED_ARTIFACT":   25,
+		"OUTCOME_UNKNOWN":        26,
+		"TRANSACTION_EXPIRED":    27,
+		"NODE_CACHE_SIZE_LIMIT":  28,
+		"NODE_CACHE_COPY_IN_USE": 29,
 	}
 )
 
@@ -107,11 +173,11 @@ func (x Failure_Code) String() string {
 }
 
 func (Failure_Code) Descriptor() protoreflect.EnumDescriptor {
-	return file_v1_pagebroker_proto_enumTypes[0].Descriptor()
+	return file_v1_pagebroker_proto_enumTypes[1].Descriptor()
 }
 
 func (Failure_Code) Type() protoreflect.EnumType {
-	return &file_v1_pagebroker_proto_enumTypes[0]
+	return &file_v1_pagebroker_proto_enumTypes[1]
 }
 
 func (x Failure_Code) Number() protoreflect.EnumNumber {
@@ -120,7 +186,7 @@ func (x Failure_Code) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Failure_Code.Descriptor instead.
 func (Failure_Code) EnumDescriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{32, 0}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{41, 0}
 }
 
 type FilesystemStorage struct {
@@ -1373,6 +1439,460 @@ func (*GetArtifactMetadataRequest_Artifact) isGetArtifactMetadataRequest_Selecto
 
 func (*GetArtifactMetadataRequest_Target) isGetArtifactMetadataRequest_Selector() {}
 
+// One container of the content and the publication that holds its files.
+type NodeCacheSource struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ContainerName string                 `protobuf:"bytes,1,opt,name=container_name,json=containerName,proto3" json:"container_name,omitempty"`
+	Artifact      *PublishedArtifact     `protobuf:"bytes,2,opt,name=artifact,proto3" json:"artifact,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeCacheSource) Reset() {
+	*x = NodeCacheSource{}
+	mi := &file_v1_pagebroker_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeCacheSource) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeCacheSource) ProtoMessage() {}
+
+func (x *NodeCacheSource) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_pagebroker_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeCacheSource.ProtoReflect.Descriptor instead.
+func (*NodeCacheSource) Descriptor() ([]byte, []int) {
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *NodeCacheSource) GetContainerName() string {
+	if x != nil {
+		return x.ContainerName
+	}
+	return ""
+}
+
+func (x *NodeCacheSource) GetArtifact() *PublishedArtifact {
+	if x != nil {
+		return x.Artifact
+	}
+	return nil
+}
+
+// Copies every container of one content into the node cache. Commit publishes
+// the copy and Abort removes it. The request names no destination path.
+// PageBroker does not add up fills that run together: the caller runs one fill
+// at a time. A copy that already exists fails with TRANSACTION_CONFLICT.
+// S3 fills share local S3 transaction slots, without reserving staging bytes.
+// A full slot pool returns UNAVAILABLE before any store I/O.
+type FillNodeCacheRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// UID naming the copy directory; for imported content, the UID in its artifact handle.
+	ContentUid      string             `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"`
+	Sources         []*NodeCacheSource `protobuf:"bytes,2,rep,name=sources,proto3" json:"sources,omitempty"`
+	FreeBytes       uint64             `protobuf:"varint,3,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"`                   // Room left under the node cache size limit.
+	LifetimeSeconds uint32             `protobuf:"varint,4,opt,name=lifetime_seconds,json=lifetimeSeconds,proto3" json:"lifetime_seconds,omitempty"` // 0 selects the default transaction lifetime.
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *FillNodeCacheRequest) Reset() {
+	*x = FillNodeCacheRequest{}
+	mi := &file_v1_pagebroker_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FillNodeCacheRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FillNodeCacheRequest) ProtoMessage() {}
+
+func (x *FillNodeCacheRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_pagebroker_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FillNodeCacheRequest.ProtoReflect.Descriptor instead.
+func (*FillNodeCacheRequest) Descriptor() ([]byte, []int) {
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *FillNodeCacheRequest) GetContentUid() string {
+	if x != nil {
+		return x.ContentUid
+	}
+	return ""
+}
+
+func (x *FillNodeCacheRequest) GetSources() []*NodeCacheSource {
+	if x != nil {
+		return x.Sources
+	}
+	return nil
+}
+
+func (x *FillNodeCacheRequest) GetFreeBytes() uint64 {
+	if x != nil {
+		return x.FreeBytes
+	}
+	return 0
+}
+
+func (x *FillNodeCacheRequest) GetLifetimeSeconds() uint32 {
+	if x != nil {
+		return x.LifetimeSeconds
+	}
+	return 0
+}
+
+type FillNodeCacheComplete struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SizeBytes     uint64                 `protobuf:"varint,1,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FillNodeCacheComplete) Reset() {
+	*x = FillNodeCacheComplete{}
+	mi := &file_v1_pagebroker_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FillNodeCacheComplete) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FillNodeCacheComplete) ProtoMessage() {}
+
+func (x *FillNodeCacheComplete) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_pagebroker_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FillNodeCacheComplete.ProtoReflect.Descriptor instead.
+func (*FillNodeCacheComplete) Descriptor() ([]byte, []int) {
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *FillNodeCacheComplete) GetSizeBytes() uint64 {
+	if x != nil {
+		return x.SizeBytes
+	}
+	return 0
+}
+
+// Rename artifacts/<uid> to .delete/<uid> before recursive cleanup. Retries finish
+// the same detached tree. Success means cleanup finished; failed cleanup needs another attempt.
+// Request and transaction IDs are required, but PageBroker keeps no transaction.
+type DeleteNodeCacheCopyRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// UID naming the copy directory; for imported content, the UID in its artifact handle.
+	ContentUid    string `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteNodeCacheCopyRequest) Reset() {
+	*x = DeleteNodeCacheCopyRequest{}
+	mi := &file_v1_pagebroker_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteNodeCacheCopyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteNodeCacheCopyRequest) ProtoMessage() {}
+
+func (x *DeleteNodeCacheCopyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_pagebroker_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteNodeCacheCopyRequest.ProtoReflect.Descriptor instead.
+func (*DeleteNodeCacheCopyRequest) Descriptor() ([]byte, []int) {
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *DeleteNodeCacheCopyRequest) GetContentUid() string {
+	if x != nil {
+		return x.ContentUid
+	}
+	return ""
+}
+
+type DeleteNodeCacheCopyComplete struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteNodeCacheCopyComplete) Reset() {
+	*x = DeleteNodeCacheCopyComplete{}
+	mi := &file_v1_pagebroker_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteNodeCacheCopyComplete) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteNodeCacheCopyComplete) ProtoMessage() {}
+
+func (x *DeleteNodeCacheCopyComplete) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_pagebroker_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteNodeCacheCopyComplete.ProtoReflect.Descriptor instead.
+func (*DeleteNodeCacheCopyComplete) Descriptor() ([]byte, []int) {
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{22}
+}
+
+// The physical UID names a directory. Only presence probes can name one container.
+type InspectNodeCacheCopyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ContentUid    string                 `protobuf:"bytes,1,opt,name=content_uid,json=contentUid,proto3" json:"content_uid,omitempty"`
+	PresenceOnly  bool                   `protobuf:"varint,2,opt,name=presence_only,json=presenceOnly,proto3" json:"presence_only,omitempty"`
+	ContainerName string                 `protobuf:"bytes,3,opt,name=container_name,json=containerName,proto3" json:"container_name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InspectNodeCacheCopyRequest) Reset() {
+	*x = InspectNodeCacheCopyRequest{}
+	mi := &file_v1_pagebroker_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InspectNodeCacheCopyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InspectNodeCacheCopyRequest) ProtoMessage() {}
+
+func (x *InspectNodeCacheCopyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_pagebroker_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InspectNodeCacheCopyRequest.ProtoReflect.Descriptor instead.
+func (*InspectNodeCacheCopyRequest) Descriptor() ([]byte, []int) {
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *InspectNodeCacheCopyRequest) GetContentUid() string {
+	if x != nil {
+		return x.ContentUid
+	}
+	return ""
+}
+
+func (x *InspectNodeCacheCopyRequest) GetPresenceOnly() bool {
+	if x != nil {
+		return x.PresenceOnly
+	}
+	return false
+}
+
+func (x *InspectNodeCacheCopyRequest) GetContainerName() string {
+	if x != nil {
+		return x.ContainerName
+	}
+	return ""
+}
+
+type InspectNodeCacheCopyComplete struct {
+	state protoimpl.MessageState             `protogen:"open.v1"`
+	State InspectNodeCacheCopyComplete_State `protobuf:"varint,1,opt,name=state,proto3,enum=snapshot.pagebroker.v1.InspectNodeCacheCopyComplete_State" json:"state,omitempty"`
+	// Only MANAGED reports the size and manifests. A sealed memory file holds
+	// the manifest bytes in this order, sorted by container name.
+	SizeBytes     uint64                                   `protobuf:"varint,2,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	Manifests     []*InspectNodeCacheCopyComplete_Manifest `protobuf:"bytes,3,rep,name=manifests,proto3" json:"manifests,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InspectNodeCacheCopyComplete) Reset() {
+	*x = InspectNodeCacheCopyComplete{}
+	mi := &file_v1_pagebroker_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InspectNodeCacheCopyComplete) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InspectNodeCacheCopyComplete) ProtoMessage() {}
+
+func (x *InspectNodeCacheCopyComplete) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_pagebroker_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InspectNodeCacheCopyComplete.ProtoReflect.Descriptor instead.
+func (*InspectNodeCacheCopyComplete) Descriptor() ([]byte, []int) {
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *InspectNodeCacheCopyComplete) GetState() InspectNodeCacheCopyComplete_State {
+	if x != nil {
+		return x.State
+	}
+	return InspectNodeCacheCopyComplete_UNSPECIFIED
+}
+
+func (x *InspectNodeCacheCopyComplete) GetSizeBytes() uint64 {
+	if x != nil {
+		return x.SizeBytes
+	}
+	return 0
+}
+
+func (x *InspectNodeCacheCopyComplete) GetManifests() []*InspectNodeCacheCopyComplete_Manifest {
+	if x != nil {
+		return x.Manifests
+	}
+	return nil
+}
+
+// Returns UNAVAILABLE while managed startup removes interrupted fills.
+// Cancels and drains the captured fills, removes their work and forgets
+// their transactions. Leaves other directories and later fills alone.
+type CleanNodeCacheFillsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CleanNodeCacheFillsRequest) Reset() {
+	*x = CleanNodeCacheFillsRequest{}
+	mi := &file_v1_pagebroker_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CleanNodeCacheFillsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CleanNodeCacheFillsRequest) ProtoMessage() {}
+
+func (x *CleanNodeCacheFillsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_pagebroker_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CleanNodeCacheFillsRequest.ProtoReflect.Descriptor instead.
+func (*CleanNodeCacheFillsRequest) Descriptor() ([]byte, []int) {
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{25}
+}
+
+type CleanNodeCacheFillsComplete struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CleanNodeCacheFillsComplete) Reset() {
+	*x = CleanNodeCacheFillsComplete{}
+	mi := &file_v1_pagebroker_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CleanNodeCacheFillsComplete) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CleanNodeCacheFillsComplete) ProtoMessage() {}
+
+func (x *CleanNodeCacheFillsComplete) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_pagebroker_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CleanNodeCacheFillsComplete.ProtoReflect.Descriptor instead.
+func (*CleanNodeCacheFillsComplete) Descriptor() ([]byte, []int) {
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{26}
+}
+
 // Captures into a temporary directory beside the destination, which Commit renames into place.
 type PrepareDirectCheckpointRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1391,7 +1911,7 @@ type PrepareDirectCheckpointRequest struct {
 
 func (x *PrepareDirectCheckpointRequest) Reset() {
 	*x = PrepareDirectCheckpointRequest{}
-	mi := &file_v1_pagebroker_proto_msgTypes[18]
+	mi := &file_v1_pagebroker_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1403,7 +1923,7 @@ func (x *PrepareDirectCheckpointRequest) String() string {
 func (*PrepareDirectCheckpointRequest) ProtoMessage() {}
 
 func (x *PrepareDirectCheckpointRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[18]
+	mi := &file_v1_pagebroker_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1416,7 +1936,7 @@ func (x *PrepareDirectCheckpointRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareDirectCheckpointRequest.ProtoReflect.Descriptor instead.
 func (*PrepareDirectCheckpointRequest) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{18}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *PrepareDirectCheckpointRequest) GetSelector() isPrepareDirectCheckpointRequest_Selector {
@@ -1482,7 +2002,7 @@ type CommitRequest struct {
 
 func (x *CommitRequest) Reset() {
 	*x = CommitRequest{}
-	mi := &file_v1_pagebroker_proto_msgTypes[19]
+	mi := &file_v1_pagebroker_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1494,7 +2014,7 @@ func (x *CommitRequest) String() string {
 func (*CommitRequest) ProtoMessage() {}
 
 func (x *CommitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[19]
+	mi := &file_v1_pagebroker_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1507,7 +2027,7 @@ func (x *CommitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitRequest.ProtoReflect.Descriptor instead.
 func (*CommitRequest) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{19}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{28}
 }
 
 // Releases PageBroker state for a live transaction. PageBroker retains up to 1,024 terminal transactions for up to
@@ -1524,7 +2044,7 @@ type AbortRequest struct {
 
 func (x *AbortRequest) Reset() {
 	*x = AbortRequest{}
-	mi := &file_v1_pagebroker_proto_msgTypes[20]
+	mi := &file_v1_pagebroker_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1536,7 +2056,7 @@ func (x *AbortRequest) String() string {
 func (*AbortRequest) ProtoMessage() {}
 
 func (x *AbortRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[20]
+	mi := &file_v1_pagebroker_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1549,7 +2069,7 @@ func (x *AbortRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbortRequest.ProtoReflect.Descriptor instead.
 func (*AbortRequest) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{20}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{29}
 }
 
 // GPU requests pass the broker pidfd returned by preparation, then one target
@@ -1561,7 +2081,7 @@ type Request struct {
 	RequestId *string `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3,oneof" json:"request_id,omitempty"`
 	// Snapshot assigns a unique transaction ID before the first request and does not reuse it while PageBroker retains it.
 	// The lifetime starts at transfer preparation and includes backend work.
-	// Active transactions expire after the broker's configured lifetime; retries do not extend it.
+	// Active transactions expire after their lifetime; retries do not extend it.
 	// Expiry cancels active work. Cleanup waits for active GPU transfers to stop.
 	TransactionId *string `protobuf:"bytes,2,opt,name=transaction_id,json=transactionId,proto3,oneof" json:"transaction_id,omitempty"`
 	// Requests a pidfd for the serving PageBroker on a successful storage
@@ -1580,6 +2100,10 @@ type Request struct {
 	//	*Request_RestoreGpu
 	//	*Request_Capabilities
 	//	*Request_GetArtifactMetadata
+	//	*Request_FillNodeCache
+	//	*Request_DeleteNodeCacheCopy
+	//	*Request_CleanNodeCacheFills
+	//	*Request_InspectNodeCacheCopy
 	Command       isRequest_Command `protobuf_oneof:"command"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1587,7 +2111,7 @@ type Request struct {
 
 func (x *Request) Reset() {
 	*x = Request{}
-	mi := &file_v1_pagebroker_proto_msgTypes[21]
+	mi := &file_v1_pagebroker_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1599,7 +2123,7 @@ func (x *Request) String() string {
 func (*Request) ProtoMessage() {}
 
 func (x *Request) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[21]
+	mi := &file_v1_pagebroker_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1612,7 +2136,7 @@ func (x *Request) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Request.ProtoReflect.Descriptor instead.
 func (*Request) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{21}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *Request) GetRequestId() string {
@@ -1733,6 +2257,42 @@ func (x *Request) GetGetArtifactMetadata() *GetArtifactMetadataRequest {
 	return nil
 }
 
+func (x *Request) GetFillNodeCache() *FillNodeCacheRequest {
+	if x != nil {
+		if x, ok := x.Command.(*Request_FillNodeCache); ok {
+			return x.FillNodeCache
+		}
+	}
+	return nil
+}
+
+func (x *Request) GetDeleteNodeCacheCopy() *DeleteNodeCacheCopyRequest {
+	if x != nil {
+		if x, ok := x.Command.(*Request_DeleteNodeCacheCopy); ok {
+			return x.DeleteNodeCacheCopy
+		}
+	}
+	return nil
+}
+
+func (x *Request) GetCleanNodeCacheFills() *CleanNodeCacheFillsRequest {
+	if x != nil {
+		if x, ok := x.Command.(*Request_CleanNodeCacheFills); ok {
+			return x.CleanNodeCacheFills
+		}
+	}
+	return nil
+}
+
+func (x *Request) GetInspectNodeCacheCopy() *InspectNodeCacheCopyRequest {
+	if x != nil {
+		if x, ok := x.Command.(*Request_InspectNodeCacheCopy); ok {
+			return x.InspectNodeCacheCopy
+		}
+	}
+	return nil
+}
+
 type isRequest_Command interface {
 	isRequest_Command()
 }
@@ -1778,6 +2338,22 @@ type Request_GetArtifactMetadata struct {
 	GetArtifactMetadata *GetArtifactMetadataRequest `protobuf:"bytes,20,opt,name=get_artifact_metadata,json=getArtifactMetadata,proto3,oneof"`
 }
 
+type Request_FillNodeCache struct {
+	FillNodeCache *FillNodeCacheRequest `protobuf:"bytes,21,opt,name=fill_node_cache,json=fillNodeCache,proto3,oneof"`
+}
+
+type Request_DeleteNodeCacheCopy struct {
+	DeleteNodeCacheCopy *DeleteNodeCacheCopyRequest `protobuf:"bytes,22,opt,name=delete_node_cache_copy,json=deleteNodeCacheCopy,proto3,oneof"`
+}
+
+type Request_CleanNodeCacheFills struct {
+	CleanNodeCacheFills *CleanNodeCacheFillsRequest `protobuf:"bytes,23,opt,name=clean_node_cache_fills,json=cleanNodeCacheFills,proto3,oneof"`
+}
+
+type Request_InspectNodeCacheCopy struct {
+	InspectNodeCacheCopy *InspectNodeCacheCopyRequest `protobuf:"bytes,24,opt,name=inspect_node_cache_copy,json=inspectNodeCacheCopy,proto3,oneof"`
+}
+
 func (*Request_StagedRestore) isRequest_Command() {}
 
 func (*Request_PrepareStagedCheckpoint) isRequest_Command() {}
@@ -1798,6 +2374,14 @@ func (*Request_Capabilities) isRequest_Command() {}
 
 func (*Request_GetArtifactMetadata) isRequest_Command() {}
 
+func (*Request_FillNodeCache) isRequest_Command() {}
+
+func (*Request_DeleteNodeCacheCopy) isRequest_Command() {}
+
+func (*Request_CleanNodeCacheFills) isRequest_Command() {}
+
+func (*Request_InspectNodeCacheCopy) isRequest_Command() {}
+
 type StagedRestoreDirectory struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	ImageDirectory *string                `protobuf:"bytes,1,opt,name=image_directory,json=imageDirectory,proto3,oneof" json:"image_directory,omitempty"`
@@ -1807,7 +2391,7 @@ type StagedRestoreDirectory struct {
 
 func (x *StagedRestoreDirectory) Reset() {
 	*x = StagedRestoreDirectory{}
-	mi := &file_v1_pagebroker_proto_msgTypes[22]
+	mi := &file_v1_pagebroker_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1819,7 +2403,7 @@ func (x *StagedRestoreDirectory) String() string {
 func (*StagedRestoreDirectory) ProtoMessage() {}
 
 func (x *StagedRestoreDirectory) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[22]
+	mi := &file_v1_pagebroker_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1832,7 +2416,7 @@ func (x *StagedRestoreDirectory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StagedRestoreDirectory.ProtoReflect.Descriptor instead.
 func (*StagedRestoreDirectory) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{22}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *StagedRestoreDirectory) GetImageDirectory() string {
@@ -1850,7 +2434,7 @@ type DirectRestoreReady struct {
 
 func (x *DirectRestoreReady) Reset() {
 	*x = DirectRestoreReady{}
-	mi := &file_v1_pagebroker_proto_msgTypes[23]
+	mi := &file_v1_pagebroker_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1862,7 +2446,7 @@ func (x *DirectRestoreReady) String() string {
 func (*DirectRestoreReady) ProtoMessage() {}
 
 func (x *DirectRestoreReady) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[23]
+	mi := &file_v1_pagebroker_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1875,7 +2459,7 @@ func (x *DirectRestoreReady) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DirectRestoreReady.ProtoReflect.Descriptor instead.
 func (*DirectRestoreReady) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{23}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{32}
 }
 
 type DirectCheckpointDirectory struct {
@@ -1887,7 +2471,7 @@ type DirectCheckpointDirectory struct {
 
 func (x *DirectCheckpointDirectory) Reset() {
 	*x = DirectCheckpointDirectory{}
-	mi := &file_v1_pagebroker_proto_msgTypes[24]
+	mi := &file_v1_pagebroker_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1899,7 +2483,7 @@ func (x *DirectCheckpointDirectory) String() string {
 func (*DirectCheckpointDirectory) ProtoMessage() {}
 
 func (x *DirectCheckpointDirectory) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[24]
+	mi := &file_v1_pagebroker_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1912,7 +2496,7 @@ func (x *DirectCheckpointDirectory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DirectCheckpointDirectory.ProtoReflect.Descriptor instead.
 func (*DirectCheckpointDirectory) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{24}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *DirectCheckpointDirectory) GetImageDirectory() string {
@@ -1931,7 +2515,7 @@ type Capabilities struct {
 
 func (x *Capabilities) Reset() {
 	*x = Capabilities{}
-	mi := &file_v1_pagebroker_proto_msgTypes[25]
+	mi := &file_v1_pagebroker_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1943,7 +2527,7 @@ func (x *Capabilities) String() string {
 func (*Capabilities) ProtoMessage() {}
 
 func (x *Capabilities) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[25]
+	mi := &file_v1_pagebroker_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1956,7 +2540,7 @@ func (x *Capabilities) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Capabilities.ProtoReflect.Descriptor instead.
 func (*Capabilities) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{25}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *Capabilities) GetCustomStorageAvailable() bool {
@@ -1976,7 +2560,7 @@ type GpuParticipantResult struct {
 
 func (x *GpuParticipantResult) Reset() {
 	*x = GpuParticipantResult{}
-	mi := &file_v1_pagebroker_proto_msgTypes[26]
+	mi := &file_v1_pagebroker_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1988,7 +2572,7 @@ func (x *GpuParticipantResult) String() string {
 func (*GpuParticipantResult) ProtoMessage() {}
 
 func (x *GpuParticipantResult) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[26]
+	mi := &file_v1_pagebroker_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2001,7 +2585,7 @@ func (x *GpuParticipantResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GpuParticipantResult.ProtoReflect.Descriptor instead.
 func (*GpuParticipantResult) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{26}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *GpuParticipantResult) GetCapturedPid() uint32 {
@@ -2027,7 +2611,7 @@ type GpuComplete struct {
 
 func (x *GpuComplete) Reset() {
 	*x = GpuComplete{}
-	mi := &file_v1_pagebroker_proto_msgTypes[27]
+	mi := &file_v1_pagebroker_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2039,7 +2623,7 @@ func (x *GpuComplete) String() string {
 func (*GpuComplete) ProtoMessage() {}
 
 func (x *GpuComplete) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[27]
+	mi := &file_v1_pagebroker_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2052,7 +2636,7 @@ func (x *GpuComplete) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GpuComplete.ProtoReflect.Descriptor instead.
 func (*GpuComplete) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{27}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *GpuComplete) GetParticipants() []*GpuParticipantResult {
@@ -2071,7 +2655,7 @@ type StagedCheckpointDirectory struct {
 
 func (x *StagedCheckpointDirectory) Reset() {
 	*x = StagedCheckpointDirectory{}
-	mi := &file_v1_pagebroker_proto_msgTypes[28]
+	mi := &file_v1_pagebroker_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2083,7 +2667,7 @@ func (x *StagedCheckpointDirectory) String() string {
 func (*StagedCheckpointDirectory) ProtoMessage() {}
 
 func (x *StagedCheckpointDirectory) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[28]
+	mi := &file_v1_pagebroker_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2096,7 +2680,7 @@ func (x *StagedCheckpointDirectory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StagedCheckpointDirectory.ProtoReflect.Descriptor instead.
 func (*StagedCheckpointDirectory) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{28}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *StagedCheckpointDirectory) GetImageDirectory() string {
@@ -2116,7 +2700,7 @@ type CommitComplete struct {
 
 func (x *CommitComplete) Reset() {
 	*x = CommitComplete{}
-	mi := &file_v1_pagebroker_proto_msgTypes[29]
+	mi := &file_v1_pagebroker_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2128,7 +2712,7 @@ func (x *CommitComplete) String() string {
 func (*CommitComplete) ProtoMessage() {}
 
 func (x *CommitComplete) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[29]
+	mi := &file_v1_pagebroker_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2141,7 +2725,7 @@ func (x *CommitComplete) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitComplete.ProtoReflect.Descriptor instead.
 func (*CommitComplete) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{29}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *CommitComplete) GetPublishedArtifact() *PublishedArtifact {
@@ -2164,7 +2748,7 @@ type GetArtifactMetadataComplete struct {
 
 func (x *GetArtifactMetadataComplete) Reset() {
 	*x = GetArtifactMetadataComplete{}
-	mi := &file_v1_pagebroker_proto_msgTypes[30]
+	mi := &file_v1_pagebroker_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2176,7 +2760,7 @@ func (x *GetArtifactMetadataComplete) String() string {
 func (*GetArtifactMetadataComplete) ProtoMessage() {}
 
 func (x *GetArtifactMetadataComplete) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[30]
+	mi := &file_v1_pagebroker_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2189,7 +2773,7 @@ func (x *GetArtifactMetadataComplete) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetArtifactMetadataComplete.ProtoReflect.Descriptor instead.
 func (*GetArtifactMetadataComplete) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{30}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *GetArtifactMetadataComplete) GetManifestDirectory() string {
@@ -2218,7 +2802,7 @@ type AbortComplete struct {
 
 func (x *AbortComplete) Reset() {
 	*x = AbortComplete{}
-	mi := &file_v1_pagebroker_proto_msgTypes[31]
+	mi := &file_v1_pagebroker_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2230,7 +2814,7 @@ func (x *AbortComplete) String() string {
 func (*AbortComplete) ProtoMessage() {}
 
 func (x *AbortComplete) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[31]
+	mi := &file_v1_pagebroker_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2243,7 +2827,7 @@ func (x *AbortComplete) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbortComplete.ProtoReflect.Descriptor instead.
 func (*AbortComplete) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{31}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{40}
 }
 
 type Failure struct {
@@ -2256,7 +2840,7 @@ type Failure struct {
 
 func (x *Failure) Reset() {
 	*x = Failure{}
-	mi := &file_v1_pagebroker_proto_msgTypes[32]
+	mi := &file_v1_pagebroker_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2268,7 +2852,7 @@ func (x *Failure) String() string {
 func (*Failure) ProtoMessage() {}
 
 func (x *Failure) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[32]
+	mi := &file_v1_pagebroker_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2281,7 +2865,7 @@ func (x *Failure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Failure.ProtoReflect.Descriptor instead.
 func (*Failure) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{32}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *Failure) GetCode() Failure_Code {
@@ -2301,7 +2885,8 @@ func (x *Failure) GetMessage() string {
 // Successful storage preparation responses requested with request_broker_pidfd
 // carry exactly one broker pidfd via SCM_RIGHTS on the first frame-header bytes.
 // The broker opens its own pidfd. GPU clients retain it for execution and pass
-// it to nsrestore. Other responses carry no FDs.
+// it to nsrestore. MANAGED inspection replies carry one sealed manifest file
+// instead. Other responses carry no FDs.
 type Response struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     *string                `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3,oneof" json:"request_id,omitempty"`
@@ -2319,6 +2904,10 @@ type Response struct {
 	//	*Response_GpuRestoreComplete
 	//	*Response_Capabilities
 	//	*Response_GetArtifactMetadataComplete
+	//	*Response_FillNodeCacheComplete
+	//	*Response_DeleteNodeCacheCopyComplete
+	//	*Response_CleanNodeCacheFillsComplete
+	//	*Response_InspectNodeCacheCopyComplete
 	Result        isResponse_Result `protobuf_oneof:"result"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2326,7 +2915,7 @@ type Response struct {
 
 func (x *Response) Reset() {
 	*x = Response{}
-	mi := &file_v1_pagebroker_proto_msgTypes[33]
+	mi := &file_v1_pagebroker_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2338,7 +2927,7 @@ func (x *Response) String() string {
 func (*Response) ProtoMessage() {}
 
 func (x *Response) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[33]
+	mi := &file_v1_pagebroker_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2351,7 +2940,7 @@ func (x *Response) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Response.ProtoReflect.Descriptor instead.
 func (*Response) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{33}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *Response) GetRequestId() string {
@@ -2474,6 +3063,42 @@ func (x *Response) GetGetArtifactMetadataComplete() *GetArtifactMetadataComplete
 	return nil
 }
 
+func (x *Response) GetFillNodeCacheComplete() *FillNodeCacheComplete {
+	if x != nil {
+		if x, ok := x.Result.(*Response_FillNodeCacheComplete); ok {
+			return x.FillNodeCacheComplete
+		}
+	}
+	return nil
+}
+
+func (x *Response) GetDeleteNodeCacheCopyComplete() *DeleteNodeCacheCopyComplete {
+	if x != nil {
+		if x, ok := x.Result.(*Response_DeleteNodeCacheCopyComplete); ok {
+			return x.DeleteNodeCacheCopyComplete
+		}
+	}
+	return nil
+}
+
+func (x *Response) GetCleanNodeCacheFillsComplete() *CleanNodeCacheFillsComplete {
+	if x != nil {
+		if x, ok := x.Result.(*Response_CleanNodeCacheFillsComplete); ok {
+			return x.CleanNodeCacheFillsComplete
+		}
+	}
+	return nil
+}
+
+func (x *Response) GetInspectNodeCacheCopyComplete() *InspectNodeCacheCopyComplete {
+	if x != nil {
+		if x, ok := x.Result.(*Response_InspectNodeCacheCopyComplete); ok {
+			return x.InspectNodeCacheCopyComplete
+		}
+	}
+	return nil
+}
+
 type isResponse_Result interface {
 	isResponse_Result()
 }
@@ -2522,6 +3147,22 @@ type Response_GetArtifactMetadataComplete struct {
 	GetArtifactMetadataComplete *GetArtifactMetadataComplete `protobuf:"bytes,20,opt,name=get_artifact_metadata_complete,json=getArtifactMetadataComplete,proto3,oneof"`
 }
 
+type Response_FillNodeCacheComplete struct {
+	FillNodeCacheComplete *FillNodeCacheComplete `protobuf:"bytes,21,opt,name=fill_node_cache_complete,json=fillNodeCacheComplete,proto3,oneof"`
+}
+
+type Response_DeleteNodeCacheCopyComplete struct {
+	DeleteNodeCacheCopyComplete *DeleteNodeCacheCopyComplete `protobuf:"bytes,22,opt,name=delete_node_cache_copy_complete,json=deleteNodeCacheCopyComplete,proto3,oneof"`
+}
+
+type Response_CleanNodeCacheFillsComplete struct {
+	CleanNodeCacheFillsComplete *CleanNodeCacheFillsComplete `protobuf:"bytes,23,opt,name=clean_node_cache_fills_complete,json=cleanNodeCacheFillsComplete,proto3,oneof"`
+}
+
+type Response_InspectNodeCacheCopyComplete struct {
+	InspectNodeCacheCopyComplete *InspectNodeCacheCopyComplete `protobuf:"bytes,24,opt,name=inspect_node_cache_copy_complete,json=inspectNodeCacheCopyComplete,proto3,oneof"`
+}
+
 func (*Response_StagedRestoreDirectory) isResponse_Result() {}
 
 func (*Response_StagedCheckpointDirectory) isResponse_Result() {}
@@ -2544,6 +3185,14 @@ func (*Response_Capabilities) isResponse_Result() {}
 
 func (*Response_GetArtifactMetadataComplete) isResponse_Result() {}
 
+func (*Response_FillNodeCacheComplete) isResponse_Result() {}
+
+func (*Response_DeleteNodeCacheCopyComplete) isResponse_Result() {}
+
+func (*Response_CleanNodeCacheFillsComplete) isResponse_Result() {}
+
+func (*Response_InspectNodeCacheCopyComplete) isResponse_Result() {}
+
 // Registered-buffer transfers. Directory staging is not implemented for NIXL.
 type NixlIOEngine struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -2553,7 +3202,7 @@ type NixlIOEngine struct {
 
 func (x *NixlIOEngine) Reset() {
 	*x = NixlIOEngine{}
-	mi := &file_v1_pagebroker_proto_msgTypes[34]
+	mi := &file_v1_pagebroker_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2565,7 +3214,7 @@ func (x *NixlIOEngine) String() string {
 func (*NixlIOEngine) ProtoMessage() {}
 
 func (x *NixlIOEngine) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[34]
+	mi := &file_v1_pagebroker_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2578,7 +3227,7 @@ func (x *NixlIOEngine) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NixlIOEngine.ProtoReflect.Descriptor instead.
 func (*NixlIOEngine) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{34}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{43}
 }
 
 type ModelStreamerIOEngine struct {
@@ -2589,7 +3238,7 @@ type ModelStreamerIOEngine struct {
 
 func (x *ModelStreamerIOEngine) Reset() {
 	*x = ModelStreamerIOEngine{}
-	mi := &file_v1_pagebroker_proto_msgTypes[35]
+	mi := &file_v1_pagebroker_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2601,7 +3250,7 @@ func (x *ModelStreamerIOEngine) String() string {
 func (*ModelStreamerIOEngine) ProtoMessage() {}
 
 func (x *ModelStreamerIOEngine) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_pagebroker_proto_msgTypes[35]
+	mi := &file_v1_pagebroker_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2614,7 +3263,59 @@ func (x *ModelStreamerIOEngine) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelStreamerIOEngine.ProtoReflect.Descriptor instead.
 func (*ModelStreamerIOEngine) Descriptor() ([]byte, []int) {
-	return file_v1_pagebroker_proto_rawDescGZIP(), []int{35}
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{44}
+}
+
+type InspectNodeCacheCopyComplete_Manifest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ContainerName string                 `protobuf:"bytes,1,opt,name=container_name,json=containerName,proto3" json:"container_name,omitempty"`
+	Length        uint64                 `protobuf:"varint,2,opt,name=length,proto3" json:"length,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InspectNodeCacheCopyComplete_Manifest) Reset() {
+	*x = InspectNodeCacheCopyComplete_Manifest{}
+	mi := &file_v1_pagebroker_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InspectNodeCacheCopyComplete_Manifest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InspectNodeCacheCopyComplete_Manifest) ProtoMessage() {}
+
+func (x *InspectNodeCacheCopyComplete_Manifest) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_pagebroker_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InspectNodeCacheCopyComplete_Manifest.ProtoReflect.Descriptor instead.
+func (*InspectNodeCacheCopyComplete_Manifest) Descriptor() ([]byte, []int) {
+	return file_v1_pagebroker_proto_rawDescGZIP(), []int{24, 0}
+}
+
+func (x *InspectNodeCacheCopyComplete_Manifest) GetContainerName() string {
+	if x != nil {
+		return x.ContainerName
+	}
+	return ""
+}
+
+func (x *InspectNodeCacheCopyComplete_Manifest) GetLength() uint64 {
+	if x != nil {
+		return x.Length
+	}
+	return 0
 }
 
 var File_v1_pagebroker_proto protoreflect.FileDescriptor
@@ -2708,7 +3409,47 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\bartifact\x18\x01 \x01(\v2).snapshot.pagebroker.v1.PublishedArtifactH\x00R\bartifact\x12@\n" +
 	"\x06target\x18\x02 \x01(\v2&.snapshot.pagebroker.v1.ArtifactTargetH\x00R\x06targetB\n" +
 	"\n" +
-	"\bselector\"\xf9\x01\n" +
+	"\bselector\"\x7f\n" +
+	"\x0fNodeCacheSource\x12%\n" +
+	"\x0econtainer_name\x18\x01 \x01(\tR\rcontainerName\x12E\n" +
+	"\bartifact\x18\x02 \x01(\v2).snapshot.pagebroker.v1.PublishedArtifactR\bartifact\"\xc4\x01\n" +
+	"\x14FillNodeCacheRequest\x12\x1f\n" +
+	"\vcontent_uid\x18\x01 \x01(\tR\n" +
+	"contentUid\x12A\n" +
+	"\asources\x18\x02 \x03(\v2'.snapshot.pagebroker.v1.NodeCacheSourceR\asources\x12\x1d\n" +
+	"\n" +
+	"free_bytes\x18\x03 \x01(\x04R\tfreeBytes\x12)\n" +
+	"\x10lifetime_seconds\x18\x04 \x01(\rR\x0flifetimeSeconds\"6\n" +
+	"\x15FillNodeCacheComplete\x12\x1d\n" +
+	"\n" +
+	"size_bytes\x18\x01 \x01(\x04R\tsizeBytes\"=\n" +
+	"\x1aDeleteNodeCacheCopyRequest\x12\x1f\n" +
+	"\vcontent_uid\x18\x01 \x01(\tR\n" +
+	"contentUid\"\x1d\n" +
+	"\x1bDeleteNodeCacheCopyComplete\"\x8a\x01\n" +
+	"\x1bInspectNodeCacheCopyRequest\x12\x1f\n" +
+	"\vcontent_uid\x18\x01 \x01(\tR\n" +
+	"contentUid\x12#\n" +
+	"\rpresence_only\x18\x02 \x01(\bR\fpresenceOnly\x12%\n" +
+	"\x0econtainer_name\x18\x03 \x01(\tR\rcontainerName\"\x94\x03\n" +
+	"\x1cInspectNodeCacheCopyComplete\x12P\n" +
+	"\x05state\x18\x01 \x01(\x0e2:.snapshot.pagebroker.v1.InspectNodeCacheCopyComplete.StateR\x05state\x12\x1d\n" +
+	"\n" +
+	"size_bytes\x18\x02 \x01(\x04R\tsizeBytes\x12[\n" +
+	"\tmanifests\x18\x03 \x03(\v2=.snapshot.pagebroker.v1.InspectNodeCacheCopyComplete.ManifestR\tmanifests\x1aI\n" +
+	"\bManifest\x12%\n" +
+	"\x0econtainer_name\x18\x01 \x01(\tR\rcontainerName\x12\x16\n" +
+	"\x06length\x18\x02 \x01(\x04R\x06length\"[\n" +
+	"\x05State\x12\x0f\n" +
+	"\vUNSPECIFIED\x10\x00\x12\n" +
+	"\n" +
+	"\x06ABSENT\x10\x01\x12\f\n" +
+	"\bREMOVING\x10\x02\x12\v\n" +
+	"\aPRESENT\x10\x03\x12\r\n" +
+	"\tUNMANAGED\x10\x04\x12\v\n" +
+	"\aMANAGED\x10\x05\"\x1c\n" +
+	"\x1aCleanNodeCacheFillsRequest\"\x1d\n" +
+	"\x1bCleanNodeCacheFillsComplete\"\xf9\x01\n" +
 	"\x1ePrepareDirectCheckpointRequest\x12J\n" +
 	"\vdestination\x18\x01 \x01(\v2&.snapshot.pagebroker.v1.StorageBackendH\x00R\vdestination\x12@\n" +
 	"\x06target\x18\x03 \x01(\v2&.snapshot.pagebroker.v1.ArtifactTargetH\x00R\x06target\x12=\n" +
@@ -2716,7 +3457,7 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\n" +
 	"\bselector\"\x0f\n" +
 	"\rCommitRequest\"\x0e\n" +
-	"\fAbortRequest\"\xb3\b\n" +
+	"\fAbortRequest\"\xcf\v\n" +
 	"\aRequest\x12\"\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tH\x01R\trequestId\x88\x01\x01\x12*\n" +
@@ -2733,7 +3474,11 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	" \x01(\v2).snapshot.pagebroker.v1.RestoreGpuRequestH\x00R\n" +
 	"restoreGpu\x12Q\n" +
 	"\fcapabilities\x18\v \x01(\v2+.snapshot.pagebroker.v1.CapabilitiesRequestH\x00R\fcapabilities\x12h\n" +
-	"\x15get_artifact_metadata\x18\x14 \x01(\v22.snapshot.pagebroker.v1.GetArtifactMetadataRequestH\x00R\x13getArtifactMetadataB\t\n" +
+	"\x15get_artifact_metadata\x18\x14 \x01(\v22.snapshot.pagebroker.v1.GetArtifactMetadataRequestH\x00R\x13getArtifactMetadata\x12V\n" +
+	"\x0ffill_node_cache\x18\x15 \x01(\v2,.snapshot.pagebroker.v1.FillNodeCacheRequestH\x00R\rfillNodeCache\x12i\n" +
+	"\x16delete_node_cache_copy\x18\x16 \x01(\v22.snapshot.pagebroker.v1.DeleteNodeCacheCopyRequestH\x00R\x13deleteNodeCacheCopy\x12i\n" +
+	"\x16clean_node_cache_fills\x18\x17 \x01(\v22.snapshot.pagebroker.v1.CleanNodeCacheFillsRequestH\x00R\x13cleanNodeCacheFills\x12l\n" +
+	"\x17inspect_node_cache_copy\x18\x18 \x01(\v23.snapshot.pagebroker.v1.InspectNodeCacheCopyRequestH\x00R\x14inspectNodeCacheCopyB\t\n" +
 	"\acommandB\r\n" +
 	"\v_request_idB\x11\n" +
 	"\x0f_transaction_id\"Z\n" +
@@ -2759,10 +3504,10 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\x1bGetArtifactMetadataComplete\x12-\n" +
 	"\x12manifest_directory\x18\x01 \x01(\tR\x11manifestDirectory\x12E\n" +
 	"\bartifact\x18\x02 \x01(\v2).snapshot.pagebroker.v1.PublishedArtifactR\bartifact\"\x0f\n" +
-	"\rAbortComplete\"\xe8\x03\n" +
+	"\rAbortComplete\"\x9f\x04\n" +
 	"\aFailure\x12=\n" +
 	"\x04code\x18\x01 \x01(\x0e2$.snapshot.pagebroker.v1.Failure.CodeH\x00R\x04code\x88\x01\x01\x12\x1d\n" +
-	"\amessage\x18\x02 \x01(\tH\x01R\amessage\x88\x01\x01\"\xe9\x02\n" +
+	"\amessage\x18\x02 \x01(\tH\x01R\amessage\x88\x01\x01\"\xa0\x03\n" +
 	"\x04Code\x12\x0f\n" +
 	"\vUNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fINVALID_REQUEST\x10\x01\x12\x19\n" +
@@ -2779,10 +3524,12 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\x10ARTIFACT_CORRUPT\x10\x18\x12\x18\n" +
 	"\x14UNSUPPORTED_ARTIFACT\x10\x19\x12\x13\n" +
 	"\x0fOUTCOME_UNKNOWN\x10\x1a\x12\x17\n" +
-	"\x13TRANSACTION_EXPIRED\x10\x1bB\a\n" +
+	"\x13TRANSACTION_EXPIRED\x10\x1b\x12\x19\n" +
+	"\x15NODE_CACHE_SIZE_LIMIT\x10\x1c\x12\x1a\n" +
+	"\x16NODE_CACHE_COPY_IN_USE\x10\x1dB\a\n" +
 	"\x05_codeB\n" +
 	"\n" +
-	"\b_message\"\x9c\t\n" +
+	"\b_message\"\x80\r\n" +
 	"\bResponse\x12\"\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tH\x01R\trequestId\x88\x01\x01\x12*\n" +
@@ -2798,7 +3545,11 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	" \x01(\v2#.snapshot.pagebroker.v1.GpuCompleteH\x00R\x15gpuCheckpointComplete\x12W\n" +
 	"\x14gpu_restore_complete\x18\v \x01(\v2#.snapshot.pagebroker.v1.GpuCompleteH\x00R\x12gpuRestoreComplete\x12J\n" +
 	"\fcapabilities\x18\f \x01(\v2$.snapshot.pagebroker.v1.CapabilitiesH\x00R\fcapabilities\x12z\n" +
-	"\x1eget_artifact_metadata_complete\x18\x14 \x01(\v23.snapshot.pagebroker.v1.GetArtifactMetadataCompleteH\x00R\x1bgetArtifactMetadataCompleteB\b\n" +
+	"\x1eget_artifact_metadata_complete\x18\x14 \x01(\v23.snapshot.pagebroker.v1.GetArtifactMetadataCompleteH\x00R\x1bgetArtifactMetadataComplete\x12h\n" +
+	"\x18fill_node_cache_complete\x18\x15 \x01(\v2-.snapshot.pagebroker.v1.FillNodeCacheCompleteH\x00R\x15fillNodeCacheComplete\x12{\n" +
+	"\x1fdelete_node_cache_copy_complete\x18\x16 \x01(\v23.snapshot.pagebroker.v1.DeleteNodeCacheCopyCompleteH\x00R\x1bdeleteNodeCacheCopyComplete\x12{\n" +
+	"\x1fclean_node_cache_fills_complete\x18\x17 \x01(\v23.snapshot.pagebroker.v1.CleanNodeCacheFillsCompleteH\x00R\x1bcleanNodeCacheFillsComplete\x12~\n" +
+	" inspect_node_cache_copy_complete\x18\x18 \x01(\v24.snapshot.pagebroker.v1.InspectNodeCacheCopyCompleteH\x00R\x1cinspectNodeCacheCopyCompleteB\b\n" +
 	"\x06resultB\r\n" +
 	"\v_request_idB\x11\n" +
 	"\x0f_transaction_id\"\x0e\n" +
@@ -2817,105 +3568,128 @@ func file_v1_pagebroker_proto_rawDescGZIP() []byte {
 	return file_v1_pagebroker_proto_rawDescData
 }
 
-var file_v1_pagebroker_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_v1_pagebroker_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
+var file_v1_pagebroker_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_v1_pagebroker_proto_msgTypes = make([]protoimpl.MessageInfo, 46)
 var file_v1_pagebroker_proto_goTypes = []any{
-	(Failure_Code)(0),                      // 0: snapshot.pagebroker.v1.Failure.Code
-	(*FilesystemStorage)(nil),              // 1: snapshot.pagebroker.v1.FilesystemStorage
-	(*S3Storage)(nil),                      // 2: snapshot.pagebroker.v1.S3Storage
-	(*StorageBackend)(nil),                 // 3: snapshot.pagebroker.v1.StorageBackend
-	(*PosixCopyIOEngine)(nil),              // 4: snapshot.pagebroker.v1.PosixCopyIOEngine
-	(*IOEngine)(nil),                       // 5: snapshot.pagebroker.v1.IOEngine
-	(*GpuDeviceMapping)(nil),               // 6: snapshot.pagebroker.v1.GpuDeviceMapping
-	(*GpuContext)(nil),                     // 7: snapshot.pagebroker.v1.GpuContext
-	(*GpuTarget)(nil),                      // 8: snapshot.pagebroker.v1.GpuTarget
-	(*CheckpointGpuRequest)(nil),           // 9: snapshot.pagebroker.v1.CheckpointGpuRequest
-	(*RestoreGpuRequest)(nil),              // 10: snapshot.pagebroker.v1.RestoreGpuRequest
-	(*CapabilitiesRequest)(nil),            // 11: snapshot.pagebroker.v1.CapabilitiesRequest
-	(*ArtifactIdentity)(nil),               // 12: snapshot.pagebroker.v1.ArtifactIdentity
-	(*ArtifactTarget)(nil),                 // 13: snapshot.pagebroker.v1.ArtifactTarget
-	(*PublishedArtifact)(nil),              // 14: snapshot.pagebroker.v1.PublishedArtifact
-	(*StagedRestoreRequest)(nil),           // 15: snapshot.pagebroker.v1.StagedRestoreRequest
-	(*DirectRestoreRequest)(nil),           // 16: snapshot.pagebroker.v1.DirectRestoreRequest
-	(*PrepareStagedCheckpointRequest)(nil), // 17: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest
-	(*GetArtifactMetadataRequest)(nil),     // 18: snapshot.pagebroker.v1.GetArtifactMetadataRequest
-	(*PrepareDirectCheckpointRequest)(nil), // 19: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest
-	(*CommitRequest)(nil),                  // 20: snapshot.pagebroker.v1.CommitRequest
-	(*AbortRequest)(nil),                   // 21: snapshot.pagebroker.v1.AbortRequest
-	(*Request)(nil),                        // 22: snapshot.pagebroker.v1.Request
-	(*StagedRestoreDirectory)(nil),         // 23: snapshot.pagebroker.v1.StagedRestoreDirectory
-	(*DirectRestoreReady)(nil),             // 24: snapshot.pagebroker.v1.DirectRestoreReady
-	(*DirectCheckpointDirectory)(nil),      // 25: snapshot.pagebroker.v1.DirectCheckpointDirectory
-	(*Capabilities)(nil),                   // 26: snapshot.pagebroker.v1.Capabilities
-	(*GpuParticipantResult)(nil),           // 27: snapshot.pagebroker.v1.GpuParticipantResult
-	(*GpuComplete)(nil),                    // 28: snapshot.pagebroker.v1.GpuComplete
-	(*StagedCheckpointDirectory)(nil),      // 29: snapshot.pagebroker.v1.StagedCheckpointDirectory
-	(*CommitComplete)(nil),                 // 30: snapshot.pagebroker.v1.CommitComplete
-	(*GetArtifactMetadataComplete)(nil),    // 31: snapshot.pagebroker.v1.GetArtifactMetadataComplete
-	(*AbortComplete)(nil),                  // 32: snapshot.pagebroker.v1.AbortComplete
-	(*Failure)(nil),                        // 33: snapshot.pagebroker.v1.Failure
-	(*Response)(nil),                       // 34: snapshot.pagebroker.v1.Response
-	(*NixlIOEngine)(nil),                   // 35: snapshot.pagebroker.v1.NixlIOEngine
-	(*ModelStreamerIOEngine)(nil),          // 36: snapshot.pagebroker.v1.ModelStreamerIOEngine
+	(InspectNodeCacheCopyComplete_State)(0),       // 0: snapshot.pagebroker.v1.InspectNodeCacheCopyComplete.State
+	(Failure_Code)(0),                             // 1: snapshot.pagebroker.v1.Failure.Code
+	(*FilesystemStorage)(nil),                     // 2: snapshot.pagebroker.v1.FilesystemStorage
+	(*S3Storage)(nil),                             // 3: snapshot.pagebroker.v1.S3Storage
+	(*StorageBackend)(nil),                        // 4: snapshot.pagebroker.v1.StorageBackend
+	(*PosixCopyIOEngine)(nil),                     // 5: snapshot.pagebroker.v1.PosixCopyIOEngine
+	(*IOEngine)(nil),                              // 6: snapshot.pagebroker.v1.IOEngine
+	(*GpuDeviceMapping)(nil),                      // 7: snapshot.pagebroker.v1.GpuDeviceMapping
+	(*GpuContext)(nil),                            // 8: snapshot.pagebroker.v1.GpuContext
+	(*GpuTarget)(nil),                             // 9: snapshot.pagebroker.v1.GpuTarget
+	(*CheckpointGpuRequest)(nil),                  // 10: snapshot.pagebroker.v1.CheckpointGpuRequest
+	(*RestoreGpuRequest)(nil),                     // 11: snapshot.pagebroker.v1.RestoreGpuRequest
+	(*CapabilitiesRequest)(nil),                   // 12: snapshot.pagebroker.v1.CapabilitiesRequest
+	(*ArtifactIdentity)(nil),                      // 13: snapshot.pagebroker.v1.ArtifactIdentity
+	(*ArtifactTarget)(nil),                        // 14: snapshot.pagebroker.v1.ArtifactTarget
+	(*PublishedArtifact)(nil),                     // 15: snapshot.pagebroker.v1.PublishedArtifact
+	(*StagedRestoreRequest)(nil),                  // 16: snapshot.pagebroker.v1.StagedRestoreRequest
+	(*DirectRestoreRequest)(nil),                  // 17: snapshot.pagebroker.v1.DirectRestoreRequest
+	(*PrepareStagedCheckpointRequest)(nil),        // 18: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest
+	(*GetArtifactMetadataRequest)(nil),            // 19: snapshot.pagebroker.v1.GetArtifactMetadataRequest
+	(*NodeCacheSource)(nil),                       // 20: snapshot.pagebroker.v1.NodeCacheSource
+	(*FillNodeCacheRequest)(nil),                  // 21: snapshot.pagebroker.v1.FillNodeCacheRequest
+	(*FillNodeCacheComplete)(nil),                 // 22: snapshot.pagebroker.v1.FillNodeCacheComplete
+	(*DeleteNodeCacheCopyRequest)(nil),            // 23: snapshot.pagebroker.v1.DeleteNodeCacheCopyRequest
+	(*DeleteNodeCacheCopyComplete)(nil),           // 24: snapshot.pagebroker.v1.DeleteNodeCacheCopyComplete
+	(*InspectNodeCacheCopyRequest)(nil),           // 25: snapshot.pagebroker.v1.InspectNodeCacheCopyRequest
+	(*InspectNodeCacheCopyComplete)(nil),          // 26: snapshot.pagebroker.v1.InspectNodeCacheCopyComplete
+	(*CleanNodeCacheFillsRequest)(nil),            // 27: snapshot.pagebroker.v1.CleanNodeCacheFillsRequest
+	(*CleanNodeCacheFillsComplete)(nil),           // 28: snapshot.pagebroker.v1.CleanNodeCacheFillsComplete
+	(*PrepareDirectCheckpointRequest)(nil),        // 29: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest
+	(*CommitRequest)(nil),                         // 30: snapshot.pagebroker.v1.CommitRequest
+	(*AbortRequest)(nil),                          // 31: snapshot.pagebroker.v1.AbortRequest
+	(*Request)(nil),                               // 32: snapshot.pagebroker.v1.Request
+	(*StagedRestoreDirectory)(nil),                // 33: snapshot.pagebroker.v1.StagedRestoreDirectory
+	(*DirectRestoreReady)(nil),                    // 34: snapshot.pagebroker.v1.DirectRestoreReady
+	(*DirectCheckpointDirectory)(nil),             // 35: snapshot.pagebroker.v1.DirectCheckpointDirectory
+	(*Capabilities)(nil),                          // 36: snapshot.pagebroker.v1.Capabilities
+	(*GpuParticipantResult)(nil),                  // 37: snapshot.pagebroker.v1.GpuParticipantResult
+	(*GpuComplete)(nil),                           // 38: snapshot.pagebroker.v1.GpuComplete
+	(*StagedCheckpointDirectory)(nil),             // 39: snapshot.pagebroker.v1.StagedCheckpointDirectory
+	(*CommitComplete)(nil),                        // 40: snapshot.pagebroker.v1.CommitComplete
+	(*GetArtifactMetadataComplete)(nil),           // 41: snapshot.pagebroker.v1.GetArtifactMetadataComplete
+	(*AbortComplete)(nil),                         // 42: snapshot.pagebroker.v1.AbortComplete
+	(*Failure)(nil),                               // 43: snapshot.pagebroker.v1.Failure
+	(*Response)(nil),                              // 44: snapshot.pagebroker.v1.Response
+	(*NixlIOEngine)(nil),                          // 45: snapshot.pagebroker.v1.NixlIOEngine
+	(*ModelStreamerIOEngine)(nil),                 // 46: snapshot.pagebroker.v1.ModelStreamerIOEngine
+	(*InspectNodeCacheCopyComplete_Manifest)(nil), // 47: snapshot.pagebroker.v1.InspectNodeCacheCopyComplete.Manifest
 }
 var file_v1_pagebroker_proto_depIdxs = []int32{
-	1,  // 0: snapshot.pagebroker.v1.StorageBackend.filesystem:type_name -> snapshot.pagebroker.v1.FilesystemStorage
-	2,  // 1: snapshot.pagebroker.v1.StorageBackend.s3:type_name -> snapshot.pagebroker.v1.S3Storage
-	4,  // 2: snapshot.pagebroker.v1.IOEngine.posix_copy:type_name -> snapshot.pagebroker.v1.PosixCopyIOEngine
-	35, // 3: snapshot.pagebroker.v1.IOEngine.nixl:type_name -> snapshot.pagebroker.v1.NixlIOEngine
-	36, // 4: snapshot.pagebroker.v1.IOEngine.model_streamer:type_name -> snapshot.pagebroker.v1.ModelStreamerIOEngine
-	6,  // 5: snapshot.pagebroker.v1.GpuContext.device_map:type_name -> snapshot.pagebroker.v1.GpuDeviceMapping
-	8,  // 6: snapshot.pagebroker.v1.CheckpointGpuRequest.targets:type_name -> snapshot.pagebroker.v1.GpuTarget
-	7,  // 7: snapshot.pagebroker.v1.CheckpointGpuRequest.context:type_name -> snapshot.pagebroker.v1.GpuContext
-	8,  // 8: snapshot.pagebroker.v1.RestoreGpuRequest.targets:type_name -> snapshot.pagebroker.v1.GpuTarget
-	7,  // 9: snapshot.pagebroker.v1.RestoreGpuRequest.context:type_name -> snapshot.pagebroker.v1.GpuContext
-	12, // 10: snapshot.pagebroker.v1.ArtifactTarget.artifact:type_name -> snapshot.pagebroker.v1.ArtifactIdentity
-	3,  // 11: snapshot.pagebroker.v1.ArtifactTarget.storage:type_name -> snapshot.pagebroker.v1.StorageBackend
-	3,  // 12: snapshot.pagebroker.v1.PublishedArtifact.storage:type_name -> snapshot.pagebroker.v1.StorageBackend
-	3,  // 13: snapshot.pagebroker.v1.StagedRestoreRequest.source:type_name -> snapshot.pagebroker.v1.StorageBackend
-	14, // 14: snapshot.pagebroker.v1.StagedRestoreRequest.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
-	5,  // 15: snapshot.pagebroker.v1.StagedRestoreRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
-	3,  // 16: snapshot.pagebroker.v1.DirectRestoreRequest.source:type_name -> snapshot.pagebroker.v1.StorageBackend
-	14, // 17: snapshot.pagebroker.v1.DirectRestoreRequest.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
-	5,  // 18: snapshot.pagebroker.v1.DirectRestoreRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
-	3,  // 19: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.destination:type_name -> snapshot.pagebroker.v1.StorageBackend
-	13, // 20: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.target:type_name -> snapshot.pagebroker.v1.ArtifactTarget
-	5,  // 21: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
-	14, // 22: snapshot.pagebroker.v1.GetArtifactMetadataRequest.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
-	13, // 23: snapshot.pagebroker.v1.GetArtifactMetadataRequest.target:type_name -> snapshot.pagebroker.v1.ArtifactTarget
-	3,  // 24: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest.destination:type_name -> snapshot.pagebroker.v1.StorageBackend
-	13, // 25: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest.target:type_name -> snapshot.pagebroker.v1.ArtifactTarget
-	5,  // 26: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
-	15, // 27: snapshot.pagebroker.v1.Request.staged_restore:type_name -> snapshot.pagebroker.v1.StagedRestoreRequest
-	17, // 28: snapshot.pagebroker.v1.Request.prepare_staged_checkpoint:type_name -> snapshot.pagebroker.v1.PrepareStagedCheckpointRequest
-	20, // 29: snapshot.pagebroker.v1.Request.commit:type_name -> snapshot.pagebroker.v1.CommitRequest
-	21, // 30: snapshot.pagebroker.v1.Request.abort:type_name -> snapshot.pagebroker.v1.AbortRequest
-	16, // 31: snapshot.pagebroker.v1.Request.direct_restore:type_name -> snapshot.pagebroker.v1.DirectRestoreRequest
-	19, // 32: snapshot.pagebroker.v1.Request.prepare_direct_checkpoint:type_name -> snapshot.pagebroker.v1.PrepareDirectCheckpointRequest
-	9,  // 33: snapshot.pagebroker.v1.Request.checkpoint_gpu:type_name -> snapshot.pagebroker.v1.CheckpointGpuRequest
-	10, // 34: snapshot.pagebroker.v1.Request.restore_gpu:type_name -> snapshot.pagebroker.v1.RestoreGpuRequest
-	11, // 35: snapshot.pagebroker.v1.Request.capabilities:type_name -> snapshot.pagebroker.v1.CapabilitiesRequest
-	18, // 36: snapshot.pagebroker.v1.Request.get_artifact_metadata:type_name -> snapshot.pagebroker.v1.GetArtifactMetadataRequest
-	27, // 37: snapshot.pagebroker.v1.GpuComplete.participants:type_name -> snapshot.pagebroker.v1.GpuParticipantResult
-	14, // 38: snapshot.pagebroker.v1.CommitComplete.published_artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
-	14, // 39: snapshot.pagebroker.v1.GetArtifactMetadataComplete.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
-	0,  // 40: snapshot.pagebroker.v1.Failure.code:type_name -> snapshot.pagebroker.v1.Failure.Code
-	23, // 41: snapshot.pagebroker.v1.Response.staged_restore_directory:type_name -> snapshot.pagebroker.v1.StagedRestoreDirectory
-	29, // 42: snapshot.pagebroker.v1.Response.staged_checkpoint_directory:type_name -> snapshot.pagebroker.v1.StagedCheckpointDirectory
-	30, // 43: snapshot.pagebroker.v1.Response.commit_complete:type_name -> snapshot.pagebroker.v1.CommitComplete
-	32, // 44: snapshot.pagebroker.v1.Response.abort_complete:type_name -> snapshot.pagebroker.v1.AbortComplete
-	33, // 45: snapshot.pagebroker.v1.Response.failure:type_name -> snapshot.pagebroker.v1.Failure
-	24, // 46: snapshot.pagebroker.v1.Response.direct_restore_ready:type_name -> snapshot.pagebroker.v1.DirectRestoreReady
-	25, // 47: snapshot.pagebroker.v1.Response.direct_checkpoint_directory:type_name -> snapshot.pagebroker.v1.DirectCheckpointDirectory
-	28, // 48: snapshot.pagebroker.v1.Response.gpu_checkpoint_complete:type_name -> snapshot.pagebroker.v1.GpuComplete
-	28, // 49: snapshot.pagebroker.v1.Response.gpu_restore_complete:type_name -> snapshot.pagebroker.v1.GpuComplete
-	26, // 50: snapshot.pagebroker.v1.Response.capabilities:type_name -> snapshot.pagebroker.v1.Capabilities
-	31, // 51: snapshot.pagebroker.v1.Response.get_artifact_metadata_complete:type_name -> snapshot.pagebroker.v1.GetArtifactMetadataComplete
-	52, // [52:52] is the sub-list for method output_type
-	52, // [52:52] is the sub-list for method input_type
-	52, // [52:52] is the sub-list for extension type_name
-	52, // [52:52] is the sub-list for extension extendee
-	0,  // [0:52] is the sub-list for field type_name
+	2,  // 0: snapshot.pagebroker.v1.StorageBackend.filesystem:type_name -> snapshot.pagebroker.v1.FilesystemStorage
+	3,  // 1: snapshot.pagebroker.v1.StorageBackend.s3:type_name -> snapshot.pagebroker.v1.S3Storage
+	5,  // 2: snapshot.pagebroker.v1.IOEngine.posix_copy:type_name -> snapshot.pagebroker.v1.PosixCopyIOEngine
+	45, // 3: snapshot.pagebroker.v1.IOEngine.nixl:type_name -> snapshot.pagebroker.v1.NixlIOEngine
+	46, // 4: snapshot.pagebroker.v1.IOEngine.model_streamer:type_name -> snapshot.pagebroker.v1.ModelStreamerIOEngine
+	7,  // 5: snapshot.pagebroker.v1.GpuContext.device_map:type_name -> snapshot.pagebroker.v1.GpuDeviceMapping
+	9,  // 6: snapshot.pagebroker.v1.CheckpointGpuRequest.targets:type_name -> snapshot.pagebroker.v1.GpuTarget
+	8,  // 7: snapshot.pagebroker.v1.CheckpointGpuRequest.context:type_name -> snapshot.pagebroker.v1.GpuContext
+	9,  // 8: snapshot.pagebroker.v1.RestoreGpuRequest.targets:type_name -> snapshot.pagebroker.v1.GpuTarget
+	8,  // 9: snapshot.pagebroker.v1.RestoreGpuRequest.context:type_name -> snapshot.pagebroker.v1.GpuContext
+	13, // 10: snapshot.pagebroker.v1.ArtifactTarget.artifact:type_name -> snapshot.pagebroker.v1.ArtifactIdentity
+	4,  // 11: snapshot.pagebroker.v1.ArtifactTarget.storage:type_name -> snapshot.pagebroker.v1.StorageBackend
+	4,  // 12: snapshot.pagebroker.v1.PublishedArtifact.storage:type_name -> snapshot.pagebroker.v1.StorageBackend
+	4,  // 13: snapshot.pagebroker.v1.StagedRestoreRequest.source:type_name -> snapshot.pagebroker.v1.StorageBackend
+	15, // 14: snapshot.pagebroker.v1.StagedRestoreRequest.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
+	6,  // 15: snapshot.pagebroker.v1.StagedRestoreRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
+	4,  // 16: snapshot.pagebroker.v1.DirectRestoreRequest.source:type_name -> snapshot.pagebroker.v1.StorageBackend
+	15, // 17: snapshot.pagebroker.v1.DirectRestoreRequest.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
+	6,  // 18: snapshot.pagebroker.v1.DirectRestoreRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
+	4,  // 19: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.destination:type_name -> snapshot.pagebroker.v1.StorageBackend
+	14, // 20: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.target:type_name -> snapshot.pagebroker.v1.ArtifactTarget
+	6,  // 21: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
+	15, // 22: snapshot.pagebroker.v1.GetArtifactMetadataRequest.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
+	14, // 23: snapshot.pagebroker.v1.GetArtifactMetadataRequest.target:type_name -> snapshot.pagebroker.v1.ArtifactTarget
+	15, // 24: snapshot.pagebroker.v1.NodeCacheSource.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
+	20, // 25: snapshot.pagebroker.v1.FillNodeCacheRequest.sources:type_name -> snapshot.pagebroker.v1.NodeCacheSource
+	0,  // 26: snapshot.pagebroker.v1.InspectNodeCacheCopyComplete.state:type_name -> snapshot.pagebroker.v1.InspectNodeCacheCopyComplete.State
+	47, // 27: snapshot.pagebroker.v1.InspectNodeCacheCopyComplete.manifests:type_name -> snapshot.pagebroker.v1.InspectNodeCacheCopyComplete.Manifest
+	4,  // 28: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest.destination:type_name -> snapshot.pagebroker.v1.StorageBackend
+	14, // 29: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest.target:type_name -> snapshot.pagebroker.v1.ArtifactTarget
+	6,  // 30: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
+	16, // 31: snapshot.pagebroker.v1.Request.staged_restore:type_name -> snapshot.pagebroker.v1.StagedRestoreRequest
+	18, // 32: snapshot.pagebroker.v1.Request.prepare_staged_checkpoint:type_name -> snapshot.pagebroker.v1.PrepareStagedCheckpointRequest
+	30, // 33: snapshot.pagebroker.v1.Request.commit:type_name -> snapshot.pagebroker.v1.CommitRequest
+	31, // 34: snapshot.pagebroker.v1.Request.abort:type_name -> snapshot.pagebroker.v1.AbortRequest
+	17, // 35: snapshot.pagebroker.v1.Request.direct_restore:type_name -> snapshot.pagebroker.v1.DirectRestoreRequest
+	29, // 36: snapshot.pagebroker.v1.Request.prepare_direct_checkpoint:type_name -> snapshot.pagebroker.v1.PrepareDirectCheckpointRequest
+	10, // 37: snapshot.pagebroker.v1.Request.checkpoint_gpu:type_name -> snapshot.pagebroker.v1.CheckpointGpuRequest
+	11, // 38: snapshot.pagebroker.v1.Request.restore_gpu:type_name -> snapshot.pagebroker.v1.RestoreGpuRequest
+	12, // 39: snapshot.pagebroker.v1.Request.capabilities:type_name -> snapshot.pagebroker.v1.CapabilitiesRequest
+	19, // 40: snapshot.pagebroker.v1.Request.get_artifact_metadata:type_name -> snapshot.pagebroker.v1.GetArtifactMetadataRequest
+	21, // 41: snapshot.pagebroker.v1.Request.fill_node_cache:type_name -> snapshot.pagebroker.v1.FillNodeCacheRequest
+	23, // 42: snapshot.pagebroker.v1.Request.delete_node_cache_copy:type_name -> snapshot.pagebroker.v1.DeleteNodeCacheCopyRequest
+	27, // 43: snapshot.pagebroker.v1.Request.clean_node_cache_fills:type_name -> snapshot.pagebroker.v1.CleanNodeCacheFillsRequest
+	25, // 44: snapshot.pagebroker.v1.Request.inspect_node_cache_copy:type_name -> snapshot.pagebroker.v1.InspectNodeCacheCopyRequest
+	37, // 45: snapshot.pagebroker.v1.GpuComplete.participants:type_name -> snapshot.pagebroker.v1.GpuParticipantResult
+	15, // 46: snapshot.pagebroker.v1.CommitComplete.published_artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
+	15, // 47: snapshot.pagebroker.v1.GetArtifactMetadataComplete.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
+	1,  // 48: snapshot.pagebroker.v1.Failure.code:type_name -> snapshot.pagebroker.v1.Failure.Code
+	33, // 49: snapshot.pagebroker.v1.Response.staged_restore_directory:type_name -> snapshot.pagebroker.v1.StagedRestoreDirectory
+	39, // 50: snapshot.pagebroker.v1.Response.staged_checkpoint_directory:type_name -> snapshot.pagebroker.v1.StagedCheckpointDirectory
+	40, // 51: snapshot.pagebroker.v1.Response.commit_complete:type_name -> snapshot.pagebroker.v1.CommitComplete
+	42, // 52: snapshot.pagebroker.v1.Response.abort_complete:type_name -> snapshot.pagebroker.v1.AbortComplete
+	43, // 53: snapshot.pagebroker.v1.Response.failure:type_name -> snapshot.pagebroker.v1.Failure
+	34, // 54: snapshot.pagebroker.v1.Response.direct_restore_ready:type_name -> snapshot.pagebroker.v1.DirectRestoreReady
+	35, // 55: snapshot.pagebroker.v1.Response.direct_checkpoint_directory:type_name -> snapshot.pagebroker.v1.DirectCheckpointDirectory
+	38, // 56: snapshot.pagebroker.v1.Response.gpu_checkpoint_complete:type_name -> snapshot.pagebroker.v1.GpuComplete
+	38, // 57: snapshot.pagebroker.v1.Response.gpu_restore_complete:type_name -> snapshot.pagebroker.v1.GpuComplete
+	36, // 58: snapshot.pagebroker.v1.Response.capabilities:type_name -> snapshot.pagebroker.v1.Capabilities
+	41, // 59: snapshot.pagebroker.v1.Response.get_artifact_metadata_complete:type_name -> snapshot.pagebroker.v1.GetArtifactMetadataComplete
+	22, // 60: snapshot.pagebroker.v1.Response.fill_node_cache_complete:type_name -> snapshot.pagebroker.v1.FillNodeCacheComplete
+	24, // 61: snapshot.pagebroker.v1.Response.delete_node_cache_copy_complete:type_name -> snapshot.pagebroker.v1.DeleteNodeCacheCopyComplete
+	28, // 62: snapshot.pagebroker.v1.Response.clean_node_cache_fills_complete:type_name -> snapshot.pagebroker.v1.CleanNodeCacheFillsComplete
+	26, // 63: snapshot.pagebroker.v1.Response.inspect_node_cache_copy_complete:type_name -> snapshot.pagebroker.v1.InspectNodeCacheCopyComplete
+	64, // [64:64] is the sub-list for method output_type
+	64, // [64:64] is the sub-list for method input_type
+	64, // [64:64] is the sub-list for extension type_name
+	64, // [64:64] is the sub-list for extension extendee
+	0,  // [0:64] is the sub-list for field type_name
 }
 
 func init() { file_v1_pagebroker_proto_init() }
@@ -2949,11 +3723,11 @@ func file_v1_pagebroker_proto_init() {
 		(*GetArtifactMetadataRequest_Artifact)(nil),
 		(*GetArtifactMetadataRequest_Target)(nil),
 	}
-	file_v1_pagebroker_proto_msgTypes[18].OneofWrappers = []any{
+	file_v1_pagebroker_proto_msgTypes[27].OneofWrappers = []any{
 		(*PrepareDirectCheckpointRequest_Destination)(nil),
 		(*PrepareDirectCheckpointRequest_Target)(nil),
 	}
-	file_v1_pagebroker_proto_msgTypes[21].OneofWrappers = []any{
+	file_v1_pagebroker_proto_msgTypes[30].OneofWrappers = []any{
 		(*Request_StagedRestore)(nil),
 		(*Request_PrepareStagedCheckpoint)(nil),
 		(*Request_Commit)(nil),
@@ -2964,12 +3738,16 @@ func file_v1_pagebroker_proto_init() {
 		(*Request_RestoreGpu)(nil),
 		(*Request_Capabilities)(nil),
 		(*Request_GetArtifactMetadata)(nil),
+		(*Request_FillNodeCache)(nil),
+		(*Request_DeleteNodeCacheCopy)(nil),
+		(*Request_CleanNodeCacheFills)(nil),
+		(*Request_InspectNodeCacheCopy)(nil),
 	}
-	file_v1_pagebroker_proto_msgTypes[22].OneofWrappers = []any{}
-	file_v1_pagebroker_proto_msgTypes[24].OneofWrappers = []any{}
-	file_v1_pagebroker_proto_msgTypes[28].OneofWrappers = []any{}
-	file_v1_pagebroker_proto_msgTypes[32].OneofWrappers = []any{}
-	file_v1_pagebroker_proto_msgTypes[33].OneofWrappers = []any{
+	file_v1_pagebroker_proto_msgTypes[31].OneofWrappers = []any{}
+	file_v1_pagebroker_proto_msgTypes[33].OneofWrappers = []any{}
+	file_v1_pagebroker_proto_msgTypes[37].OneofWrappers = []any{}
+	file_v1_pagebroker_proto_msgTypes[41].OneofWrappers = []any{}
+	file_v1_pagebroker_proto_msgTypes[42].OneofWrappers = []any{
 		(*Response_StagedRestoreDirectory)(nil),
 		(*Response_StagedCheckpointDirectory)(nil),
 		(*Response_CommitComplete)(nil),
@@ -2981,14 +3759,18 @@ func file_v1_pagebroker_proto_init() {
 		(*Response_GpuRestoreComplete)(nil),
 		(*Response_Capabilities)(nil),
 		(*Response_GetArtifactMetadataComplete)(nil),
+		(*Response_FillNodeCacheComplete)(nil),
+		(*Response_DeleteNodeCacheCopyComplete)(nil),
+		(*Response_CleanNodeCacheFillsComplete)(nil),
+		(*Response_InspectNodeCacheCopyComplete)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_v1_pagebroker_proto_rawDesc), len(file_v1_pagebroker_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   36,
+			NumEnums:      2,
+			NumMessages:   46,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
