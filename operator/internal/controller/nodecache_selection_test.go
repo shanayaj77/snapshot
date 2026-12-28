@@ -213,7 +213,7 @@ func TestSelectNodeSnapshots(t *testing.T) {
 			lists := map[string][]snapshotv1alpha1.NodeCacheSnapshot{}
 			for i := range tc.nodes {
 				node := &tc.nodes[i]
-				selection := selectNodeSnapshots(node, policies)
+				selection := selectNodeSnapshots(node, policies, nil)
 				if selection == nil {
 					continue
 				}
@@ -239,7 +239,7 @@ func TestSelectNodeSnapshotsCountsWhatItDoesNotList(t *testing.T) {
 	}
 
 	node := cacheNode("n1", nil)
-	selection := selectNodeSnapshots(&node, preparePolicies(policies, snapshots, contents))
+	selection := selectNodeSnapshots(&node, preparePolicies(policies, snapshots, contents), nil)
 	require.NotNil(t, selection)
 	require.Len(t, selection.Snapshots, snapshotv1alpha1.NodeCacheMaxSnapshots)
 	assert.EqualValues(t, 3, selection.UnlistedSnapshotCount)
@@ -265,7 +265,7 @@ func TestSelectNodeSnapshotsKeepsAliasAfterPolicyCap(t *testing.T) {
 			prepared := preparePolicies(policies, []snapshotv1alpha1.PodSnapshot{
 				boundSnapshot("team-b", "late", "content", nil), boundSnapshot("team-a", "early", "content", nil),
 			}, []snapshotv1alpha1.PodSnapshotContent{readyContent("content")})
-			got := selectNodeSnapshots(&node, prepared)
+			got := selectNodeSnapshots(&node, prepared, nil)
 			require.NotNil(t, got)
 			require.Len(t, got.Snapshots, 1)
 			row := got.Snapshots[0]
@@ -290,12 +290,12 @@ func TestSnapshotSelectionsAreIndependentAcrossNodes(t *testing.T) {
 	matching := policiesForNodes(policies, nodes)
 	prepared := preparePolicies(matching, snapshots, []snapshotv1alpha1.PodSnapshotContent{readyContent("c")})
 	require.Len(t, prepared, 2)
-	a := selectNodeSnapshots(&nodes[0], prepared)
+	a := selectNodeSnapshots(&nodes[0], prepared, nil)
 	require.NotNil(t, a)
 	require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "model", "c", "first", "shared")}, a.Snapshots)
 	a.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: a.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	a.Snapshots[0].Policies[0] = "changed"
-	b := selectNodeSnapshots(&nodes[1], prepared)
+	b := selectNodeSnapshots(&nodes[1], prepared, nil)
 	require.NotNil(t, b)
 	require.Nil(t, b.Source)
 	require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "model", "c", "shared")}, b.Snapshots)

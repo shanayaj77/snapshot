@@ -130,7 +130,7 @@ func (r *SnapshotNodeCacheReconciler) reconcileNamedNode(ctx context.Context, na
 		}
 		cache = nil
 	}
-	return r.reconcileNode(ctx, name, node, cache, selectNodeSnapshots(node, policies))
+	return r.reconcileNode(ctx, name, node, cache, selectNodeSnapshots(node, policies, cache))
 }
 
 // loadMatchingPolicies returns the policies that select at least one of the nodes, with
@@ -212,8 +212,8 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context) err
 			return err
 		}
 		node := nodes[name]
-		desired := selectNodeSnapshots(node, policies)
 		cached, known := caches[name]
+		desired := selectNodeSnapshots(node, policies, cached)
 		if !known && desired == nil {
 			continue
 		}
@@ -236,7 +236,6 @@ func (r *SnapshotNodeCacheReconciler) reconcileNode(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	retainKnownDirectories(desired, cache)
 	held := cache != nil && cache.Spec.Source != nil
 	current, err := r.updateNodeCache(ctx, name, node != nil, cache, desired)
 	if err != nil {

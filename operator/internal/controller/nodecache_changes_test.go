@@ -511,8 +511,13 @@ func TestNodeCacheInvalidImportDoesNotRetrySelection(t *testing.T) {
 	})
 	named := nodeCacheRequest(nodeCacheNodeWork, node.Name)
 	for _, request := range []ctrl.Request{nodeCachePass, nodeCachePass, named} {
-		_, err := r.Reconcile(ctx, request)
+		result, err := r.Reconcile(ctx, request)
 		require.NoError(t, err)
+		if request == nodeCachePass {
+			require.Equal(t, ctrl.Result{RequeueAfter: nodeCacheSelectionInterval}, result)
+		} else {
+			require.Zero(t, result)
+		}
 		cache, err := getNodeCache(t, cl, node.Name)
 		require.NoError(t, err)
 		require.Equal(t, []api.NodeCacheSnapshot{cacheEntry("team-a", "model", "c2", "p")}, cache.Spec.Snapshots)
