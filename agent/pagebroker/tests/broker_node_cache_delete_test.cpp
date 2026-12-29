@@ -489,11 +489,11 @@ TEST_F(BrokerNodeCacheDeleteTest, DetachedPathBlocksAdmissionAndSurvivesAConflic
   EXPECT_TRUE(fs::exists(detached / "remaining"));
 
   fs::remove_all(detached);
-  EXPECT_EQ(broker_.HandleRequest(fill).failure().code(), Failure::TRANSACTION_CONFLICT);
+  EXPECT_EQ(broker_.HandleRequest(fill).failure().code(), Failure::NODE_CACHE_COPY_EXISTS);
   EXPECT_TRUE(fs::exists(container_ / "image"));
   ASSERT_TRUE(broker_.HandleRequest(Delete()).has_delete_node_cache_copy_complete());
   fs::create_symlink(cache_ / "missing", copy_);
-  EXPECT_EQ(broker_.HandleRequest(fill).failure().code(), Failure::TRANSACTION_CONFLICT);
+  EXPECT_EQ(broker_.HandleRequest(fill).failure().code(), Failure::NODE_CACHE_COPY_EXISTS);
   EXPECT_TRUE(fs::is_symlink(fs::symlink_status(copy_)));
   fs::remove(copy_);
   EXPECT_TRUE(broker_.HandleRequest(fill).has_fill_node_cache_complete());

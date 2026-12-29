@@ -72,17 +72,8 @@ NodeCacheDirectoryExists(const Path& directory)
   return true;
 }
 
-void
-EnsureNodeCacheDirectory(const Path& directory)
-{
-  if (mkdir(directory.c_str(), S_IRWXU) == 0)
-    return;
-  const int error = errno;
-  if (error != EEXIST)
-    throw std::system_error(error, std::generic_category(), "create node cache directory");
-  if (!NodeCacheDirectoryExists(directory))
-    throw TransferError(Failure::STORAGE_ERROR, "node cache directory disappeared during creation");
-}
+// Leave 1 GiB free at admission. Other writers may still use it during the copy.
+constexpr uintmax_t kCacheHeadroomBytes = 1ULL << 30;
 
 struct FillSource {
   std::unique_ptr<NodeCacheCopyAccess> reader;
@@ -107,7 +98,7 @@ PrepareNodeCacheSources(const NodeCache& cache, const v1::FillNodeCacheRequest& 
     cancellation.ThrowIfCancelled();
     engine.ValidateArtifact(artifact, storage);
     cancellation.ThrowIfCancelled();
-    auto prepared = engine.PrepareRestore(location, cancellation, &artifact, false, TransferMode::FullCopy);
+    auto prepared = engine.PrepareRestore(location, cancellation, &artifact, InventoryScope::FullPublication, TransferMode::Staged);
     cancellation.ThrowIfCancelled();
     const auto publication_bytes = prepared.inventory.size_bytes();
     if (publication_bytes > fill.free_bytes() - size_bytes)
@@ -220,12 +211,21 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
 
   std::vector<FillSource> sources;
   const auto size_bytes = PrepareNodeCacheSources(*this, fill, engine, cancellation, sources);
-  if (filesystem_storage::AvailableBytes(root_) < size_bytes)
+  const auto free = filesystem_storage::AvailableBytes(root_);
+  const auto usable = free > kCacheHeadroomBytes ? free - kCacheHeadroomBytes : 0;
+  if (size_bytes > usable)
     throw TransferError(Failure::INSUFFICIENT_STORAGE, "insufficient node cache disk space");
 
   cancellation.ThrowIfCancelled();
-  EnsureNodeCacheDirectory(fill_directory.parent_path());
-  transaction.CreateFillDirectory(fill_directory);
+  if (transaction.OwnsAnyDirectory())
+    throw std::logic_error("transaction already owns a directory");
+  filesystem_storage::EnsureDirectory(fill_directory.parent_path(), fs::perms::owner_all);
+  cancellation.ThrowIfCancelled();
+  // Prepare the path before mkdir so taking ownership cannot allocate.
+  Path owned_directory = fill_directory;
+  filesystem_storage::CreateDirectoryExclusive(owned_directory, fs::perms::owner_all);
+  transaction.OwnDirectory(std::move(owned_directory));
+  cancellation.ThrowIfCancelled();
   const Path container_root = fill_directory / kContainersDirectory;
   fs::create_directory(container_root);
   for (int i = 0; i < fill.sources_size(); ++i) {
@@ -249,7 +249,7 @@ NodeCache::StageFill(const v1::FillNodeCacheRequest& fill, const TransferEngine&
 void
 NodeCache::PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& fill)
 {
-  EnsureNodeCacheDirectory(fill.final_directory.parent_path());
+  filesystem_storage::EnsureDirectory(fill.final_directory.parent_path(), fs::perms::owner_all);
   transaction.cancellation().ThrowIfCancelled();
   const auto uid = fill.final_directory.filename().string();
   {
@@ -510,7 +510,7 @@ NodeCache::CheckFillAvailable(const std::string& uid) const
   CheckNoDetachedCopy(uid);
   const Path directory = CopyDirectory(uid);
   if (NodeCacheDirectoryExists(directory.parent_path()) && fs::exists(fs::symlink_status(directory)))
-    throw TransferError(Failure::TRANSACTION_CONFLICT, "node cache copy already exists");
+    throw TransferError(Failure::NODE_CACHE_COPY_EXISTS, "node cache copy already exists");
 }
 
 void
@@ -528,7 +528,7 @@ NodeCache::DeleteCopy(const std::string& content_uid)
   if (published && pending)
     throw TransferError(Failure::STORAGE_ERROR, "published and detached node cache copies conflict");
   if (published) {
-    EnsureNodeCacheDirectory(detached.parent_path());
+    filesystem_storage::EnsureDirectory(detached.parent_path(), fs::perms::owner_all);
     filesystem_storage::RenameWithoutOverwrite(copy, detached);
   }
   try {

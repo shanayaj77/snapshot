@@ -91,19 +91,15 @@ class Transaction {
   void PrepareTransfer(std::shared_ptr<TransactionResources> resources, uintmax_t initial_bytes,
       const PublishedArtifact* artifact = nullptr,
       std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {});
-  // Records exclusive ownership after the capture directory has been created.
-  void OwnDirectory(const Path& directory);
-  // Renames an owned directory and drops ownership of its former name.
-  void RenameStaging(const Path& directory, const Path& destination);
-
+  void OwnDirectory(Path directory) noexcept;
+  bool OwnsAnyDirectory() const noexcept { return !transfer_directory_.empty(); }
   // Mark before staging so Clean can signal cancellation without taking the transaction lock.
   void MarkNodeCacheFill() { node_cache_fill_.store(true); }
   bool is_node_cache_fill() const { return node_cache_fill_.load(); }
 
-  // The caller holds mutex() and starts with no owned directory. Record
-  // ownership without allocating after exclusive creation succeeds.
-  void CreateFillDirectory(Path directory);
   bool OwnsDirectory(const Path& directory) const;
+  // A successful rename releases the old path so cleanup cannot remove a new owner's files.
+  void RenameStaging(const Path& directory, const Path& destination);
 
   void Reserve(uintmax_t bytes);
   Cancellation cancellation() const { return cancellation_.WithDeadline(deadline_); }

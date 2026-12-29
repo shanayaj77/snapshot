@@ -152,20 +152,34 @@ func TestFillNodeCacheReturnsSize(t *testing.T) {
 	artifact.ArtifactHandle = "artifacts/content-1/containers/main"
 	artifact.Storage = filesystem("/checkpoints/store")
 	sources := []*NodeCacheSource{{ContainerName: "main", Artifact: artifact}}
-	client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
-		want := &FillNodeCacheRequest{
-			ContentUid: "content-1", Sources: sources, FreeBytes: 64, LifetimeSeconds: 2,
-		}
-		if request.GetTransactionId() != "fill" || !proto.Equal(request.GetFillNodeCache(), want) {
-			return fmt.Errorf("unexpected fill request: %v", request)
-		}
-		return sendResponse(connection, replyFor(request, &Response_FillNodeCacheComplete{
-			FillNodeCacheComplete: &FillNodeCacheComplete{SizeBytes: 32},
-		}))
-	})
-	size, err := client.FillNodeCache(t.Context(), "fill", "content-1", sources, 64, 1500*time.Millisecond)
-	if err != nil || size != 32 {
-		t.Fatalf("FillNodeCache = %d, %v, want 32, nil", size, err)
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		seconds uint32
+	}{
+		{"default", 0, 0},
+		{"subsecond", time.Nanosecond, 1},
+		{"rounded up", 1500 * time.Millisecond, 2},
+		{"whole seconds", 5 * time.Second, 5},
+		{"maximum", (1<<32 - 1) * time.Second, 1<<32 - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+				want := &FillNodeCacheRequest{
+					ContentUid: "content-1", Sources: sources, FreeBytes: 64, TransactionTimeoutSeconds: tc.seconds,
+				}
+				if request.GetTransactionId() != "fill" || !proto.Equal(request.GetFillNodeCache(), want) {
+					return fmt.Errorf("unexpected fill request: %v", request)
+				}
+				return sendResponse(connection, replyFor(request, &Response_FillNodeCacheComplete{
+					FillNodeCacheComplete: &FillNodeCacheComplete{SizeBytes: 32},
+				}))
+			})
+			size, err := client.FillNodeCache(t.Context(), "fill", "content-1", sources, 64, tc.timeout)
+			if err != nil || size != 32 {
+				t.Fatalf("FillNodeCache = %d, %v, want 32, nil", size, err)
+			}
+		})
 	}
 }
 
@@ -174,17 +188,17 @@ func TestFillNodeCacheValidatesBeforeRequest(t *testing.T) {
 		name       string
 		contentUID string
 		sources    []*NodeCacheSource
-		lifetime   time.Duration
+		timeout    time.Duration
 		wantError  string
 	}{
 		{name: "missing content UID", sources: []*NodeCacheSource{{}}, wantError: "requires a content UID and sources"},
 		{name: "missing sources", contentUID: "content-1", wantError: "requires a content UID and sources"},
-		{name: "negative lifetime", contentUID: "content-1", sources: []*NodeCacheSource{{}}, lifetime: -time.Second, wantError: "must be nonnegative"},
-		{name: "large lifetime", contentUID: "content-1", sources: []*NodeCacheSource{{}}, lifetime: 1 << 62, wantError: "exceeds the protocol limit"},
+		{name: "negative timeout", contentUID: "content-1", sources: []*NodeCacheSource{{}}, timeout: -time.Second, wantError: "must be nonnegative"},
+		{name: "large timeout", contentUID: "content-1", sources: []*NodeCacheSource{{}}, timeout: 1 << 62, wantError: "exceeds the protocol limit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var client Client
-			_, err := client.FillNodeCache(t.Context(), "fill", tc.contentUID, tc.sources, 0, tc.lifetime)
+			_, err := client.FillNodeCache(t.Context(), "fill", tc.contentUID, tc.sources, 0, tc.timeout)
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("FillNodeCache error = %v, want %q", err, tc.wantError)
 			}
@@ -342,7 +356,7 @@ func TestStorageFailuresRemainTypedAndAreNotRetried(t *testing.T) {
 func TestOversizedFailureMessageKeepsCode(t *testing.T) {
 	for _, code := range []Failure_Code{Failure_STORE_MISMATCH, Failure_ACCESS_DENIED, Failure_STORAGE_UNAVAILABLE,
 		Failure_ARTIFACT_NOT_FOUND, Failure_ARTIFACT_CORRUPT, Failure_UNSUPPORTED_ARTIFACT,
-		Failure_OUTCOME_UNKNOWN, Failure_TRANSACTION_EXPIRED, Failure_NODE_CACHE_SIZE_LIMIT, Failure_NODE_CACHE_COPY_IN_USE} {
+		Failure_OUTCOME_UNKNOWN, Failure_TRANSACTION_EXPIRED, Failure_NODE_CACHE_SIZE_LIMIT, Failure_NODE_CACHE_COPY_IN_USE, Failure_NODE_CACHE_COPY_EXISTS} {
 		message := strings.Repeat("x", maxFailureMessageSize+1)
 		calls := 0
 		client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
@@ -806,5 +820,20 @@ func TestNodeCacheInspectionReturnsOnlyConclusiveProbeStates(t *testing.T) {
 		if (err == nil) != allowed || allowed && result.State != state {
 			t.Fatalf("state %v: %v, %v", state, result, err)
 		}
+	}
+}
+
+func TestFillNodeCacheFailuresRemainTyped(t *testing.T) {
+	for _, code := range []Failure_Code{Failure_NODE_CACHE_SIZE_LIMIT, Failure_NODE_CACHE_COPY_EXISTS, Failure_TRANSACTION_CONFLICT, Failure_INSUFFICIENT_STORAGE} {
+		t.Run(code.String(), func(t *testing.T) {
+			broker := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+				return sendResponse(connection, replyFor(request, &Response_Failure{Failure: &Failure{Code: code.Enum()}}))
+			})
+			_, err := broker.FillNodeCache(t.Context(), "fill", "uid", []*NodeCacheSource{{ContainerName: "main"}}, 12, time.Minute)
+			var failure *FailureError
+			if !errors.As(err, &failure) || failure.Code() != code {
+				t.Fatalf("FillNodeCache lost failure code %v: %v", code, err)
+			}
+		})
 	}
 }
