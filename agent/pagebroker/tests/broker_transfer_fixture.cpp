@@ -27,6 +27,7 @@ struct StatvfsOverride {
   snapshot::pagebroker::Path path;
   uintmax_t available;
   int error;
+  unsigned long flags;
 };
 thread_local std::optional<StatvfsOverride> statvfs_override;
 }  // namespace
@@ -50,6 +51,7 @@ extern "C" int __wrap_statvfs(const char* path, struct statvfs* result)
     return -1;
   }
   *result = {};
+  result->f_flag = statvfs_override->flags;
   result->f_frsize = 1;
   result->f_bavail = statvfs_override->available;
   return 0;
@@ -106,9 +108,9 @@ ScopedCacheIoHook::ScopedCacheIoHook(std::function<void(CacheIo, const Path&)> h
 }
 ScopedCacheIoHook::~ScopedCacheIoHook() { cache_io_hook = {}; }
 
-ScopedStatvfsHook::ScopedStatvfsHook(Path path, uintmax_t available, int error)
+ScopedStatvfsHook::ScopedStatvfsHook(Path path, uintmax_t available, int error, unsigned long flags)
 {
-  statvfs_override = StatvfsOverride{std::move(path), available, error};
+  statvfs_override = StatvfsOverride{std::move(path), available, error, flags};
 }
 ScopedStatvfsHook::~ScopedStatvfsHook() { statvfs_override.reset(); }
 
