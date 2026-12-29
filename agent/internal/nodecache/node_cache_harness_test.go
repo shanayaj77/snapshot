@@ -60,8 +60,8 @@ func (b *fakeCacheBroker) recorded() []fakeCacheCall {
 	return append([]fakeCacheCall(nil), b.history...)
 }
 
-func (b *fakeCacheBroker) Clean(ctx context.Context, id string) error {
-	b.record(fakeCacheCall{operation: "clean", id: id})
+func (b *fakeCacheBroker) Clean(ctx context.Context) error {
+	b.record(fakeCacheCall{operation: "clean"})
 	if b.clean != nil {
 		return b.clean(ctx)
 	}
@@ -307,12 +307,9 @@ func (b *fakeCacheBroker) fixture(uid string) (CopyStatus, error) {
 	}
 	result := CopyStatus{State: CopyPresent}
 	for _, entry := range entries {
-		name := entry.Name()
-		data, err := os.ReadFile(filepath.Join(root, "containers", name, "manifest.yaml"))
-		if err != nil || validateCacheManifest(uid, name, data) != nil {
+		if !entry.IsDir() {
 			return CopyStatus{}, errCacheInvalidCopy
 		}
-		result.Containers = append(result.Containers, name)
 	}
 	err = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
-	"github.com/google/uuid"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -19,8 +18,8 @@ import (
 // Broker cleans up earlier fills and checks managed copies.
 type Broker interface {
 	// Clean cancels and removes the fills of an earlier run.
-	Clean(context.Context, string) error
-	// Inspect checks one directory and validates the managed manifests.
+	Clean(context.Context) error
+	// Inspect reports ownership and size for one directory.
 	Inspect(context.Context, string) (CopyStatus, error)
 }
 
@@ -84,7 +83,7 @@ func (c *Controller) runOperation(ctx context.Context, op *operation) outcome {
 	case opClean:
 		cleanCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
 		defer cancel()
-		return outcome{err: c.broker.Clean(cleanCtx, uuid.NewString())}
+		return outcome{err: c.broker.Clean(cleanCtx)}
 	default:
 		findings := make([]finding, 0, len(op.targets))
 		for _, target := range op.targets {

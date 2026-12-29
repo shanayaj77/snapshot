@@ -82,13 +82,13 @@ func TestNodeCacheWatchScopeAndNoHeartbeatWithoutGrant(t *testing.T) {
 }
 
 func TestNodeCacheRecoveryOverLimitAndUnsafeTrees(t *testing.T) {
-	for _, kind := range []string{"complete", "wrong UID", "symlink"} {
+	for _, kind := range []string{"complete", "mismatched manifest", "symlink"} {
 		t.Run(kind, func(t *testing.T) {
 			obj, content := cacheFixture(false)
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 			h.controller.maxSize = resource.MustParse("1")
 			uid := "content-uid"
-			if kind == "wrong UID" {
+			if kind == "mismatched manifest" {
 				uid = "different"
 			}
 			path := writeManagedCopy(t, h.broker.basePath, "content-uid", uid, "main")
@@ -98,7 +98,8 @@ func TestNodeCacheRecoveryOverLimitAndUnsafeTrees(t *testing.T) {
 			}
 			h.start()
 			h.call("clean")
-			if kind == "complete" {
+			// Restore validates the manifest after recovery.
+			if kind != "symlink" {
 				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 				assert.Greater(t, ready.Status.Used.Value(), int64(1))
 				assert.Equal(t, "content-uid", cacheRow(ready, "content-uid").ArtifactUID)

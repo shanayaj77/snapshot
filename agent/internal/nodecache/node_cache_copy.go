@@ -6,11 +6,9 @@ package nodecache
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
-	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -18,23 +16,14 @@ import (
 
 // CopyStatus describes PageBroker's answer for one directory.
 type CopyStatus struct {
-	State      CopyState
-	Size       uint64
-	Containers []string
+	State CopyState
+	Size  uint64
 }
 
 var (
 	errInspectionDenied  = errors.New("node cache inspection: permission denied")
 	errInspectionTimeout = errors.New("node cache inspection timed out")
 )
-
-func validateCacheManifest(uid, container string, data []byte) error {
-	manifest, err := types.ParseManifest(data)
-	if err != nil || !manifest.Artifact.Matches(uid, container) {
-		return errCacheInvalidCopy
-	}
-	return nil
-}
 
 // CopyState describes a directory at the time of an inspection or presence probe.
 type CopyState int
@@ -44,13 +33,13 @@ const (
 	CopyUnknown CopyState = iota
 	// CopyAbsent means that nothing is at the destination.
 	CopyAbsent
-	// CopyPresent means the path exists. Only a full inspection validates the manifests.
+	// CopyPresent means the path exists. Only Inspect establishes ownership.
 	CopyPresent
 	// CopyBlocked means that the destination holds something else.
 	CopyBlocked
 	// CopyUnreadable means that PageBroker could not read the directory.
 	CopyUnreadable
-	// PageBroker is still cleaning up the detached directory.
+	// A detached directory still occupies disk space.
 	CopyRemoving
 )
 
@@ -88,19 +77,10 @@ func (c *Controller) inspectCopy(ctx context.Context, uid string) finding {
 		found.State = status.State
 	case status.State != CopyPresent:
 		found.err = errCacheUnavailable
-	case len(status.Containers) == 0:
-		found.State = CopyBlocked
 	default:
 		found.CopyStatus = status
 	}
 	return found
-}
-
-// PageBroker returns unique names in sorted order. Kubernetes can list them in any order.
-func sameContainers(expected, actual []string) bool {
-	names := slices.Clone(expected)
-	slices.Sort(names)
-	return slices.Equal(names, actual)
 }
 
 // inspect looks at one copy. It never changes the disk.
@@ -113,39 +93,33 @@ func (c *Controller) inspect(ctx context.Context, target inspection) finding {
 	if found.State != CopyPresent {
 		return found
 	}
-	// Something is at the destination. The content names the containers
-	// that a complete copy holds.
-	uid, names, err := c.copyIdentity(ctx, *target.snapshot)
+	uid, err := c.copyIdentity(ctx, *target.snapshot)
 	switch {
 	case errors.Is(err, errCacheInvalidCopy), err == nil && uid != artifactUID:
 		return finding{CopyStatus: CopyStatus{State: CopyBlocked}, artifactUID: artifactUID}
-	case err == nil:
-		if !sameContainers(names, found.Containers) {
-			return finding{CopyStatus: CopyStatus{State: CopyBlocked}, artifactUID: artifactUID}
-		}
-	default:
+	case err != nil:
 		return finding{CopyStatus: CopyStatus{State: CopyUnknown}, err: err}
 	}
 	return found
 }
 
-// copyIdentity reads the content of a selected copy for the UID of its
-// directory and for its containers.
-func (c *Controller) copyIdentity(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot) (string, []string, error) {
+// A status row and a selection must still refer to the same physical artifact.
+func (c *Controller) copyIdentity(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot) (string, error) {
 	content := &snapshotv1alpha1.PodSnapshotContent{}
 	readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
 	defer cancel()
 	if err := c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content); err != nil {
 		// A slow content read ends the batch just like a slow broker call.
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(readCtx.Err(), context.DeadlineExceeded) {
-			return "", nil, errInspectionTimeout
+			return "", errInspectionTimeout
 		}
-		return "", nil, err
+		return "", err
 	}
 	if string(content.UID) != s.ContentUID {
-		return "", nil, errCacheInvalidCopy
+		return "", errCacheInvalidCopy
 	}
-	return cacheContentIdentity(content)
+	uid, _, err := cacheContentIdentity(content)
+	return uid, err
 }
 
 // cacheContentIdentity returns the UID of the directory of a content, and its
