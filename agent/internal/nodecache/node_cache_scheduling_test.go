@@ -461,7 +461,7 @@ func TestCacheInspectionTimeoutKeepsCompletedResults(t *testing.T) {
 		h.broker.inspect = func(_ context.Context, uid string) (CopyStatus, error) {
 			switch uid {
 			case "content-uid":
-				return CopyStatus{State: CopyPresent, Size: 71, Containers: []string{"main"}}, nil
+				return CopyStatus{State: CopyPresent, Size: 71}, nil
 			case "timeout":
 				return CopyStatus{}, context.DeadlineExceeded
 			default:
@@ -504,7 +504,7 @@ func TestCacheSlowCopiesDoNotKeepALaterCopyFromItsCheck(t *testing.T) {
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 		h.broker.inspect = func(_ context.Context, uid string) (CopyStatus, error) {
 			if uid == healthy.ContentUID {
-				return CopyStatus{State: CopyPresent, Size: 71, Containers: []string{"main"}}, nil
+				return CopyStatus{State: CopyPresent, Size: 71}, nil
 			}
 			// Cap the simulation so a regression cannot run the clock forever.
 			if len(h.broker.inspected()) <= 4 {
@@ -559,7 +559,7 @@ func TestCacheSlowContentReadEndsTheInspectionBatch(t *testing.T) {
 						}
 						return CopyStatus{State: CopyAbsent}, nil
 					}
-					return CopyStatus{State: CopyPresent, Size: 71, Containers: []string{"main"}}, nil
+					return CopyStatus{State: CopyPresent, Size: 71}, nil
 				}
 				h.start()
 				h.call("clean")
