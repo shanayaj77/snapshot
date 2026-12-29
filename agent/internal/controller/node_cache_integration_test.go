@@ -43,7 +43,7 @@ func (b *missingCopyBroker) Inspect(context.Context, string) (nodecache.CopyStat
 func (b *missingCopyBroker) Probe(context.Context, string, string) (nodecache.CopyState, error) {
 	return nodecache.CopyAbsent, nil
 }
-func (b *missingCopyBroker) Clean(context.Context, string) error { close(b.cleaned); return nil }
+func (b *missingCopyBroker) Clean(context.Context) error { close(b.cleaned); return nil }
 func (b *missingCopyBroker) Stage(context.Context, nodecache.FillRequest) (uint64, error) {
 	b.unexpected.Add(1)
 	return 0, errors.New("unexpected fill")
@@ -53,7 +53,7 @@ func (b *missingCopyBroker) Commit(context.Context, string) error {
 	return errors.New("unexpected commit")
 }
 func (b *missingCopyBroker) Abort(context.Context, string) error { b.unexpected.Add(1); return nil }
-func (b *missingCopyBroker) Delete(context.Context, string, string) error {
+func (b *missingCopyBroker) Delete(context.Context, string) error {
 	b.unexpected.Add(1)
 	return errors.New("unexpected delete")
 }
