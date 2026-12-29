@@ -4,8 +4,10 @@
 #include "tests/broker_transfer_fixture.hpp"
 
 #include <atomic>
-#include <future>
+#include <cerrno>
+#include <climits>
 #include <fcntl.h>
+#include <future>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdexcept>
@@ -18,7 +20,18 @@ namespace snapshot::pagebroker {
 // Run a one-shot callback after registration, before the first transaction lock.
 namespace {
 thread_local std::function<void()> before_transaction_lock;
+thread_local bool deny_next_stat = false;
 }
+extern "C" int __real_fstatat(int, const char*, struct stat*, int);
+extern "C" int __wrap_fstatat(int dir, const char* name, struct stat* result, int flags)
+{
+  if (std::exchange(deny_next_stat, false)) {
+    errno = EACCES;
+    return -1;
+  }
+  return __real_fstatat(dir, name, result, flags);
+}
+
 std::mutex& RealMutex(Transaction*) asm("__real__ZN8snapshot10pagebroker11Transaction5mutexEv");
 std::mutex& WrappedMutex(Transaction*) asm("__wrap__ZN8snapshot10pagebroker11Transaction5mutexEv");
 std::mutex& WrappedMutex(Transaction* transaction)
@@ -897,9 +910,23 @@ TEST_F(BrokerNodeCacheDeleteTest, StagingCleanupFailureDoesNotKeepACacheReader)
 
 TEST_F(BrokerNodeCacheDeleteTest, MaintenanceRequiresOnlyARequestID)
 {
+  CreateCopy();
+  auto restore = OpenCopy("completed");
+  ASSERT_TRUE(broker_.HandleRequest(restore).has_direct_restore_ready());
+  restore.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(restore).has_commit_complete());
+
   auto probe = RequestFor("probe");
   probe.mutable_probe_node_cache_copy()->set_artifact_uid("content-uid");
   for (auto request : {probe, Inspect(), Delete(), Clean()}) {
+    // An ID supplied by an old client must not retain a completed restore.
+    request.set_transaction_id("completed");
+    bool locked = false;
+    before_transaction_lock = [&] { locked = true; };
+    const auto result = broker_.HandleRequest(request);
+    before_transaction_lock = {};
+    EXPECT_FALSE(result.has_failure());
+    EXPECT_FALSE(locked);
     request.clear_transaction_id();
     EXPECT_FALSE(broker_.HandleRequest(request).has_failure());
     request.set_request_broker_pidfd(true);
@@ -910,6 +937,26 @@ TEST_F(BrokerNodeCacheDeleteTest, MaintenanceRequiresOnlyARequestID)
     request.clear_request_id();
     EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
   }
+}
+
+TEST_F(BrokerNodeCacheDeleteTest, InspectionLogsTheFailedOperationAndPreservesTheFailureCode)
+{
+  CreateCopy();
+  // A component longer than NAME_MAX fails when opening the copy.
+  testing::internal::CaptureStderr();
+  const auto open_error = broker_.HandleRequest(Inspect(std::string(NAME_MAX + 1, 'x')));
+  const auto open_log = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(open_error.failure().code(), Failure::STORAGE_ERROR);
+  EXPECT_NE(open_log.find("open node cache child"), std::string::npos);
+
+  testing::internal::CaptureStderr();
+  deny_next_stat = true;
+  const auto stat_error = broker_.HandleRequest(Inspect());
+  deny_next_stat = false;
+  const auto stat_log = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(stat_error.failure().code(), Failure::ACCESS_DENIED);
+  EXPECT_NE(stat_log.find("stat node cache entry"), std::string::npos);
+  EXPECT_EQ(broker_.HandleRequest(Inspect("missing")).inspect_node_cache_copy_complete().state(), v1::ABSENT);
 }
 
 TEST_F(BrokerNodeCacheDeleteTest, InspectionReadsOnlyCommittedCopiesAndMatchesStageSize)

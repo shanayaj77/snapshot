@@ -168,8 +168,10 @@ InspectionResult(v1::NodeCacheCopyState state)
 int
 Checked(int value, const char* operation)
 {
-  if (value < 0)
-    throw std::system_error(errno, std::generic_category(), operation);
+  if (value < 0) {
+    const int error = errno;
+    throw std::system_error(error, std::generic_category(), operation);
+  }
   return value;
 }
 
