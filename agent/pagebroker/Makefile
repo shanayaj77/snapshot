@@ -35,7 +35,7 @@ BROKER_TEST_SOURCES := tests/broker_transfer_test.cpp tests/broker_checkpoint_te
 # Wrap mkdir and GPU calls to inject failures without requiring CUDA.
 BROKER_TEST_WRAP_FLAGS := -Wl,--wrap=_ZN8snapshot10pagebroker11Transaction5mutexEv \
 	-Wl,--wrap=_ZNK8snapshot10pagebroker3gpu9GpuEngine9AvailableEv \
-	-Wl,--wrap=mkdir,--wrap=statvfs,--wrap=renameat2,--wrap=syncfs \
+	-Wl,--wrap=mkdir,--wrap=statvfs,--wrap=fstatat,--wrap=fdopendir,--wrap=renameat2,--wrap=syncfs \
 	-Wl,--wrap=_ZNSt10filesystem14symlink_statusERKNS_7__cxx114pathE \
 	-Wl,--wrap=_ZN8snapshot10pagebroker18filesystem_storage13RemoveStagingERKNSt10filesystem7__cxx114pathE \
 	-Wl,--wrap=_ZN8snapshot10pagebroker3gpu9GpuEngine10CheckpointERNS1_8ArtifactERKSt6vectorINS1_11ParticipantESaIS6_EERNS0_12CancellationE \
