@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -41,7 +40,9 @@ struct NodeCacheFillDescriptor {
 
 class Transaction {
  public:
-  Transaction() = default;
+  enum class Kind { Transfer, NodeCacheFill };
+  explicit Transaction(Kind kind = Kind::Transfer) : kind_(kind) {}
+  bool IsNodeCacheFill() const { return kind_ == Kind::NodeCacheFill; }
   ~Transaction();
   Transaction(const Transaction&) = delete;
   Transaction& operator=(const Transaction&) = delete;
@@ -82,6 +83,8 @@ class Transaction {
   void set_descriptor(Descriptor descriptor);
   // Returns false while cleanup is pending; otherwise leaves the descriptor empty.
   bool TryClearDescriptor();
+  // After the last read and GPU drain, staging cleanup can proceed independently.
+  void ReleaseRestoreReader();
   bool retain_terminal();
   bool expired(std::chrono::steady_clock::time_point now) const;
 
@@ -93,10 +96,6 @@ class Transaction {
       std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {});
   void OwnDirectory(Path directory) noexcept;
   bool OwnsAnyDirectory() const noexcept { return !transfer_directory_.empty(); }
-  // Mark before staging so Clean can signal cancellation without taking the transaction lock.
-  void MarkNodeCacheFill() { node_cache_fill_.store(true); }
-  bool is_node_cache_fill() const { return node_cache_fill_.load(); }
-
   bool OwnsDirectory(const Path& directory) const;
   // A successful rename releases the old path so cleanup cannot remove a new owner's files.
   void RenameStaging(const Path& directory, const Path& destination);
@@ -131,6 +130,6 @@ class Transaction {
   std::optional<CheckpointPublication> publication_;
   Path transfer_directory_;
   bool transfer_expired_ = false;
-  std::atomic<bool> node_cache_fill_{false};
+  const Kind kind_;
 };
 }  // namespace snapshot::pagebroker

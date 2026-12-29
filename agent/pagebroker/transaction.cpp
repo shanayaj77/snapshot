@@ -43,6 +43,13 @@ Transaction::set_descriptor(Descriptor descriptor)
   descriptor_ = std::move(descriptor);
 }
 
+void
+Transaction::ReleaseRestoreReader()
+{
+  if (auto* restore = std::get_if<RestoreTransactionDescriptor>(&descriptor_))
+    restore->ReleaseReader();
+}
+
 bool
 Transaction::TryClearDescriptor()
 {
