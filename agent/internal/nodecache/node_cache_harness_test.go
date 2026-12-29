@@ -31,8 +31,8 @@ import (
 )
 
 type fakeCacheCall struct {
-	operation, id string
-	at            time.Time
+	operation string
+	at        time.Time
 }
 type fakeCacheBroker struct {
 	basePath    string
