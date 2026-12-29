@@ -113,22 +113,6 @@ def _restore(value, saved, *, node=None, label="restore", expected=cache.CACHE_S
     cache.assert_restore_source(owner, node, expected)
 
 
-def _recover_publication(value, saved, policy):
-    node = value.nodes[0]
-    obj, row = _ready(value, saved)
-    marker = shlex.quote(f"/local/artifacts/{row['artifactUID']}/.snapshot-managed")
-    identity = f"/local/marker-{saved.uid}"
-    value.temporary_paths.add(identity)
-    stat = f"stat -c '%d:%i:%z' {marker}"
-    value.script(node, f"{stat} > {shlex.quote(identity)}")
-    value.reset_ready_copy(node, saved.uid, policy, obj["metadata"]["uid"])
-    current, recovered = _ready(value, saved)
-    assert current["metadata"]["uid"] != obj["metadata"]["uid"]
-    assert parse_quantity(recovered["size"]) == parse_quantity(row["size"])
-    value.script(node, f'test "$({stat})" = "$(cat {shlex.quote(identity)})"')
-    _restore(value, saved, label="rediscovered")
-
-
 def _last_policy(value):
     saved = _save(value)
     node = value.nodes[0]
@@ -155,12 +139,38 @@ def _disable_and_reset(value):
     node = value.nodes[0]
     policy = _select(value, saved)
     _, row = _ready(value, saved)
+    marker = shlex.quote(f"/local/artifacts/{row['artifactUID']}/.snapshot-managed")
+    identity = f"/local/marker-{saved.uid}"
+    value.temporary_paths.add(identity)
+    stat = f"stat -c '%d:%i:%z' {marker}"
+
+    # Simulate interrupted private work alongside the published copy.
+    interrupted = f"interrupted-{uuid.uuid4().hex}"
+    value.artifacts.add(interrupted)
+    staged = f"/local/.fill/{interrupted}.partial"
+    detached = f"/local/.delete/{interrupted}"
+    value.script(node, f"""
+        {stat} > {shlex.quote(identity)}
+        test ! -L /local/.fill
+        test ! -L /local/.delete
+        mkdir -p {staged} {detached}
+        touch {staged}/payload {detached}/payload
+    """)
     value.configure(size=None)
     value.publication(node, row["artifactUID"], present=True)
+    value.script(node, f"test -f {staged}/payload; test -f {detached}/payload")
     value.configure(size="1Gi")
-    _ready(value, saved)
+    value.script(node, f"test ! -e {staged}; test ! -e {detached}")
+    obj, ready = _ready(value, saved)
+    assert parse_quantity(ready["size"]) == parse_quantity(row["size"])
     _restore(value, saved, label="recovered")
-    _recover_publication(value, saved, policy)
+
+    value.reset_ready_copy(node, saved.uid, policy, obj["metadata"]["uid"])
+    current, recovered = _ready(value, saved)
+    assert current["metadata"]["uid"] != obj["metadata"]["uid"]
+    assert parse_quantity(recovered["size"]) == parse_quantity(row["size"])
+    value.script(node, f'test "$({stat})" = "$(cat {shlex.quote(identity)})"')
+    _restore(value, saved, label="rediscovered")
 
 
 def _capacity(value):

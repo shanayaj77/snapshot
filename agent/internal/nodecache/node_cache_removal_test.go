@@ -49,7 +49,7 @@ func TestCacheRemovalBusyReaderExcludesRestoreAndKeepsBytes(t *testing.T) {
 	refused := make(chan struct{}, 1)
 	var busy atomic.Bool
 	busy.Store(true)
-	h.broker.delete = func(context.Context, string, string) error {
+	h.broker.delete = func(context.Context, string) error {
 		if busy.Load() {
 			select {
 			case refused <- struct{}{}:
@@ -86,7 +86,7 @@ func TestCacheRemovalReselectionFinishesBeforeRefill(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	defer once.Do(func() { close(release) })
-	h.broker.delete = func(context.Context, string, string) error { close(entered); <-release; return nil }
+	h.broker.delete = func(context.Context, string) error { close(entered); <-release; return nil }
 	h.start()
 	select {
 	case <-entered:
@@ -123,7 +123,7 @@ func TestCacheRemovalLostReplyAndPatchAreRetried(t *testing.T) {
 			return nil
 		}})
 		var calls atomic.Int32
-		h.broker.delete = func(context.Context, string, string) error {
+		h.broker.delete = func(context.Context, string) error {
 			if calls.Add(1) == 1 {
 				return errors.New("delete response lost after removal")
 			}
@@ -215,7 +215,7 @@ func TestCacheRemovalRestartRetriesDeselectedCopy(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(root, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "partial"), nil, 0o600))
-	h.broker.delete = func(context.Context, string, string) error { return os.RemoveAll(root) }
+	h.broker.delete = func(context.Context, string) error { return os.RemoveAll(root) }
 	h.start()
 	h.call("delete")
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return len(o.Status.Snapshots) == 0 })
@@ -274,7 +274,7 @@ func TestCacheRemovalRetriesOtherUIDWhileReaderIsBusy(t *testing.T) {
 	other.ArtifactUID = "other"
 	obj.Status.Snapshots = append(obj.Status.Snapshots, other)
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	h.broker.delete = func(_ context.Context, _, uid string) error {
+	h.broker.delete = func(_ context.Context, uid string) error {
 		if uid == "content-uid" {
 			return errCacheCopyInUse
 		}
@@ -325,7 +325,7 @@ func TestCacheRemovalRetainsUnverifiableInterruptedTree(t *testing.T) {
 	require.NoError(t, os.MkdirAll(root, 0o700))
 	sentinel := filepath.Join(root, "unverified")
 	require.NoError(t, os.WriteFile(sentinel, []byte("keep"), 0o600))
-	h.broker.delete = func(_ context.Context, _, uid string) error {
+	h.broker.delete = func(_ context.Context, uid string) error {
 		if uid != "other" {
 			return errors.New("unverified UID must not be deleted")
 		}
@@ -357,7 +357,7 @@ func TestCacheRemovalRecoversExistingCopyAfterSizeLimit(t *testing.T) {
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 			h.controller.maxSize = limit
 
-			h.broker.delete = func(context.Context, string, string) error { return nil }
+			h.broker.delete = func(context.Context, string) error { return nil }
 			h.start()
 			refused := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed))
 			row := cacheRow(refused, "content-uid")
@@ -415,7 +415,7 @@ func TestCacheRemovalFreedRoomSupersedesInFlightSizeRefusal(t *testing.T) {
 		}
 		return 10, nil
 	}
-	h.broker.delete = func(ctx context.Context, _, _ string) error {
+	h.broker.delete = func(ctx context.Context, _ string) error {
 		select {
 		case <-stageStarted:
 			return nil
@@ -485,7 +485,7 @@ func TestCacheRemovalWorkerRefusesIncompleteLiveState(t *testing.T) {
 				return nil
 			}})
 			h.broker.clean = func(context.Context) error { armed.Store(true); return nil }
-			h.broker.delete = func(context.Context, string, string) error { return nil }
+			h.broker.delete = func(context.Context, string) error { return nil }
 			gvr := snapshotv1alpha1.GroupVersion.WithResource("snapshotnodecaches")
 			require.NoError(t, h.dynamic.Resource(gvr).Delete(context.Background(), obj.Name, metav1.DeleteOptions{}))
 			h.start()
@@ -577,7 +577,7 @@ func TestCacheRemovalDuringObjectReplacement(t *testing.T) {
 					var once sync.Once
 					unblock := func() { once.Do(func() { close(release) }) }
 					defer unblock()
-					h.broker.delete = func(ctx context.Context, _, _ string) error {
+					h.broker.delete = func(ctx context.Context, _ string) error {
 						close(entered)
 						// Keep the RPC outstanding until the test selects its outcome.
 						select {
@@ -740,7 +740,7 @@ func TestCacheRemovalPublishesWithdrawalBeforeDelete(t *testing.T) {
 	root, err := artifact.ResolveContentRoot(h.broker.basePath, "content-uid")
 	require.NoError(t, err)
 	h.broker.clean = func(context.Context) error { armed.Store(true); return nil }
-	h.broker.delete = func(ctx context.Context, _, _ string) error {
+	h.broker.delete = func(ctx context.Context, _ string) error {
 		access := h.controller.RestoreAccess()
 		decision := access.Lookup("content-uid")
 		copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "content-uid", "main", access)
@@ -858,7 +858,7 @@ func TestCacheRemovalPublishesWithdrawalSeenByStatusWrite(t *testing.T) {
 	root, err := artifact.ResolveContentRoot(h.broker.basePath, "content-uid")
 	require.NoError(t, err)
 	h.broker.clean = func(context.Context) error { armed.Store(true); return nil }
-	h.broker.delete = func(ctx context.Context, _, uid string) error {
+	h.broker.delete = func(ctx context.Context, uid string) error {
 		deletion <- uid
 		select {
 		case <-deleteRelease:
@@ -919,7 +919,7 @@ func TestCacheRemovalUsesRecordedDirectoryWithoutContent(t *testing.T) {
 				}
 				obj.Spec.Snapshots = nil
 				h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
-				h.broker.delete = func(context.Context, string, string) error { return nil }
+				h.broker.delete = func(context.Context, string) error { return nil }
 				h.start()
 				call := h.call("delete")
 				want := directoryUID
@@ -948,7 +948,7 @@ func TestCacheRemovalHeartbeatRequiresAnotherGrant(t *testing.T) {
 				}
 				h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 				// A blocked removal does not suppress heartbeats after startup is ready.
-				h.broker.delete = func(ctx context.Context, _, _ string) error { <-ctx.Done(); return ctx.Err() }
+				h.broker.delete = func(ctx context.Context, _ string) error { <-ctx.Done(); return ctx.Err() }
 				if granted {
 					other := content.DeepCopy()
 					other.Name = "other"

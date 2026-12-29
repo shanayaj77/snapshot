@@ -559,7 +559,7 @@ func TestCacheRestoreDuringFillAndRemoval(t *testing.T) {
 			return 0, ctx.Err()
 		}
 	}
-	h.broker.delete = func(ctx context.Context, id, uid string) error {
+	h.broker.delete = func(ctx context.Context, uid string) error {
 		deleting <- uid
 		select {
 		case <-release:
@@ -713,7 +713,7 @@ func TestCacheDelayedMissAfterSameUIDReturns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheReadyFixture()
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-		h.broker.delete = func(context.Context, string, string) error { return nil }
+		h.broker.delete = func(context.Context, string) error { return nil }
 		h.start()
 		h.call("clean")
 		synctest.Wait()

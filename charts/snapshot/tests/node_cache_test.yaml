@@ -490,14 +490,14 @@ tests:
     - failedTemplate:
         errorPattern: storage.nodeCache.fillTimeout
 
-  - it: disables managed recovery on PVC when the cache is disabled
+  - it: omits the management flag on PVC when the cache is disabled
     template: templates/daemonset.yaml
     asserts:
       - notContains:
           path: spec.template.spec.containers[1].args
           content: --manage-node-cache
 
-  - it: disables managed recovery on PVC for manual copies
+  - it: omits the management flag on PVC for manual copies
     template: templates/daemonset.yaml
     set:
       storage.nodeCache.enabled: true
@@ -506,20 +506,17 @@ tests:
           path: spec.template.spec.containers[1].args
           content: --manage-node-cache
 
-  - it: enables managed recovery on PVC
+  - it: omits the management flag for a writable PVC cache
     template: templates/daemonset.yaml
     set:
       storage.nodeCache.enabled: true
       storage.nodeCache.maxSize: 10Gi
     asserts:
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[1].args
           content: --manage-node-cache
-      - contains:
-          path: spec.template.spec.containers[1].args
-          content: 'on'
 
-  - it: disables managed recovery on S3 when the cache is disabled
+  - it: omits the management flag on S3 when the cache is disabled
     template: templates/daemonset.yaml
     set:
       storage.type: s3
@@ -532,7 +529,7 @@ tests:
           path: spec.template.spec.containers[1].args
           content: --manage-node-cache
 
-  - it: disables managed recovery on S3 for manual copies
+  - it: omits the management flag on S3 for manual copies
     template: templates/daemonset.yaml
     set:
       storage.type: s3
@@ -549,7 +546,7 @@ tests:
           path: spec.template.spec.containers[1].volumeMounts
           content: {name: node-cache, mountPath: /node-cache, readOnly: true}
 
-  - it: enables managed recovery on S3 and only PageBroker writes
+  - it: mounts a managed cache writable only for PageBroker on S3
     template: templates/daemonset.yaml
     set:
       storage.type: s3
@@ -560,12 +557,9 @@ tests:
       storage.nodeCache.enabled: true
       storage.nodeCache.maxSize: 10Gi
     asserts:
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[1].args
           content: --manage-node-cache
-      - contains:
-          path: spec.template.spec.containers[1].args
-          content: 'on'
       - contains:
           path: spec.template.spec.containers[0].volumeMounts
           content: {name: node-cache, mountPath: /node-cache, readOnly: true}

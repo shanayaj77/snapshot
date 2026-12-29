@@ -281,7 +281,12 @@ class CacheRelease:
             assert (parse_quantity(actual) if actual else None) == (parse_quantity(size) if size else None)
             pod = k8s.read_pod(self.config.namespace, name, request_timeout=REQUEST_TIMEOUT)
             broker = next(c for c in pod.spec.containers if c.name == "pagebroker")
-            assert ("--manage-node-cache" in (broker.args or [])) == bool(enabled and size)
+            assert "--manage-node-cache" not in (broker.args or [])
+            for container in (broker, next(c for c in pod.spec.containers if c.name == "agent")):
+                mount = next((m for m in container.volume_mounts or [] if m.name == "node-cache"), None)
+                assert (mount is not None) == enabled
+                if mount:
+                    assert bool(mount.read_only) == (container.name == "agent" or size is None)
             volume = next((v for v in pod.spec.volumes if v.name == "node-cache"), None)
             assert (volume.host_path.path if volume and volume.host_path else None) == (path if enabled else None)
 

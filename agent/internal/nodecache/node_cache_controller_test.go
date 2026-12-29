@@ -287,7 +287,7 @@ func TestNodeCacheIdleRetriesDoNotPollTheAPI(t *testing.T) {
 					}
 					return cl.Get(ctx, key, obj, opts...)
 				}})
-				h.broker.delete = func(context.Context, string, string) error { return errCacheCopyInUse }
+				h.broker.delete = func(context.Context, string) error { return errCacheCopyInUse }
 				h.start()
 				h.call("clean")
 				synctest.Wait()

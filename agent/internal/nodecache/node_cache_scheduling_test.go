@@ -31,12 +31,12 @@ func TestCacheFillWaitsForRemovalOfSharedDirectory(t *testing.T) {
 		}}
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 		release := make(chan struct{})
-		h.broker.probe = func(ctx context.Context, _, _ string) (CopyState, error) {
+		h.broker.inspect = func(ctx context.Context, _ string) (CopyStatus, error) {
 			select {
 			case <-release:
-				return CopyAbsent, nil
+				return CopyStatus{State: CopyAbsent}, nil
 			case <-ctx.Done():
-				return CopyUnknown, ctx.Err()
+				return CopyStatus{}, ctx.Err()
 			}
 		}
 		h.start()
@@ -46,9 +46,11 @@ func TestCacheFillWaitsForRemovalOfSharedDirectory(t *testing.T) {
 		h.tick(time.Second)
 		synctest.Wait()
 		during := cacheOperations(h.broker)
+		inspected := h.broker.inspected()
 		close(release)
 		synctest.Wait()
-		require.Equal(t, []fakeCacheCall{{uid: "content-uid"}}, h.broker.probes)
+		require.Equal(t, []string{"content-uid"}, inspected)
+		require.Empty(t, h.broker.probes)
 		require.Equal(t, []string{"clean"}, during)
 		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
 		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyReady)(readNodeCache(t, h)))
@@ -336,7 +338,7 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 			}
 			return cl.Get(ctx, key, o, opts...)
 		}})
-		h.broker.delete = func(ctx context.Context, _, _ string) error {
+		h.broker.delete = func(ctx context.Context, _ string) error {
 			deletes.Add(1)
 			select {
 			case <-ctx.Done():
@@ -514,7 +516,7 @@ func TestCacheInspectionTimeoutKeepsCompletedResults(t *testing.T) {
 		h.broker.inspect = func(_ context.Context, uid string) (CopyStatus, error) {
 			switch uid {
 			case "content-uid":
-				return CopyStatus{State: CopyPresent, Size: 71, Containers: []string{"main"}}, nil
+				return CopyStatus{State: CopyPresent, Size: 71}, nil
 			case "timeout":
 				return CopyStatus{}, context.DeadlineExceeded
 			default:
@@ -577,7 +579,7 @@ func TestCacheRemovalUsesConfirmedRow(t *testing.T) {
 						return ctx.Err()
 					}
 				}
-				h.broker.delete = func(context.Context, string, string) error { return nil }
+				h.broker.delete = func(context.Context, string) error { return nil }
 				h.start()
 				h.call("clean")
 				synctest.Wait()
@@ -614,7 +616,7 @@ func TestCacheSlowCopiesDoNotKeepALaterCopyFromItsCheck(t *testing.T) {
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 		h.broker.inspect = func(_ context.Context, uid string) (CopyStatus, error) {
 			if uid == healthy.ContentUID {
-				return CopyStatus{State: CopyPresent, Size: 71, Containers: []string{"main"}}, nil
+				return CopyStatus{State: CopyPresent, Size: 71}, nil
 			}
 			// Cap the simulation so a regression cannot run the clock forever.
 			if len(h.broker.inspected()) <= 4 {
@@ -669,7 +671,7 @@ func TestCacheSlowContentReadEndsTheInspectionBatch(t *testing.T) {
 						}
 						return CopyStatus{State: CopyAbsent}, nil
 					}
-					return CopyStatus{State: CopyPresent, Size: 71, Containers: []string{"main"}}, nil
+					return CopyStatus{State: CopyPresent, Size: 71}, nil
 				}
 				h.start()
 				h.call("clean")
@@ -697,7 +699,7 @@ func TestCacheSlowContentReadEndsTheInspectionBatch(t *testing.T) {
 
 func holdCacheDelete(h *cacheHarness) chan struct{} {
 	release := make(chan struct{})
-	h.broker.delete = func(ctx context.Context, _, _ string) error {
+	h.broker.delete = func(ctx context.Context, _ string) error {
 		select {
 		case <-release:
 			return nil

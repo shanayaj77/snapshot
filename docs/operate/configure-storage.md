@@ -427,10 +427,11 @@ kubectl delete snapshotnodecache <node-name>
 
 This cancels a running fill and resets attempts for all copies on that node.
 If a policy still selects the node, the coordinator recreates the object.
-The agent recovers complete managed copies that a policy still selects.
+For each selected copy, the agent asks PageBroker to check the directory
+under its artifact UID for the ownership marker and count its bytes.
+Restore checks the manifest before it uses the copy.
 A published copy that no policy selects can stay on disk after the reset.
-Snapshot does not count it toward the cache limit. PageBroker finishes cleanup
-of copies already moved to `.delete/`.
+Snapshot does not count it toward the cache limit.
 
 When the last policy stops selecting a copy, Snapshot writes `Removing` and
 removes the copy after readers finish. Reselection before that write keeps the
@@ -450,12 +451,18 @@ be retried. If a Ready copy is confirmed absent during restore, the agent writes
 selected copies by hand.
 
 If the cache object changes during a deletion, Snapshot excludes the copy
-until it can confirm the result of the deletion. A restart during
-removal resumes cleanup under `.delete/<uid>`, even without its manifest.
+until it can confirm the result of the deletion.
 PageBroker first renames the whole copy out of `artifacts/` on the same
 filesystem. It reports success only when the renamed tree is gone. Removing
 bytes stay charged until cleanup completes and the status row clears. A selected
 copy can then fill again.
+
+At startup, PageBroker makes one pass over `.fill/` and `.delete/` on a
+writable cache. It removes unfinished fills and detached copies, even if
+their manifests are gone. It leaves published copies under `artifacts/`
+in place. A slow filesystem can delay startup. PageBroker logs cleanup
+errors and continues. Leftover files can use space until the next restart.
+
 These recovery rules cover process restarts, not sudden loss of node power.
 Snapshot leaves unverifiable trees under `artifacts/` untouched. Verify their
 identity before manual cleanup.
@@ -845,16 +852,20 @@ chart's `56Gi` default, not the node's allocatable memory.
 By default, an S3 restore reserves each staging file before it downloads. A
 restore that does not fit is rejected at admission with `INSUFFICIENT_STORAGE`
 with either setting. If the volume fills after admission, the restore fails
-when it next reserves a file, and PageBroker returns `STORAGE_ERROR` with
-`checkpoint storage operation failed`; the response does not name `ENOSPC`.
+when it next reserves a file, and PageBroker returns `STORAGE_ERROR`.
 With `pageBroker.transferEngine.modelStreamer.restorePreallocate: false`,
 PageBroker skips the reservation and the download allocates pages as it writes
 them.
 
+This setting also applies to S3 node cache fills. PageBroker checks that
+the copy leaves 1 GiB free on the cache disk before it starts. Other writers
+can still consume that space. If preallocation fails because the disk is
+full, the fill returns `INSUFFICIENT_STORAGE`.
+
 > [!WARNING]
-> With `restorePreallocate: false`, a staging volume that fills after admission
-> crashes PageBroker with `SIGBUS`. Every checkpoint and restore in flight on
-> the node fails with it, including other tenants'. The agent only reports that
+> With `restorePreallocate: false`, a mapped write to a full staging volume
+> or cache disk can crash PageBroker with `SIGBUS`. Every checkpoint, restore
+> and cache fill in progress on the node fails. The agent only reports that
 > the PageBroker connection closed (`read PageBroker response: EOF`). To tell it
 > from other causes, check the `pagebroker` container in the agent Pod: it
 > restarts, and its last state is `terminated` with reason `Error` and
@@ -864,6 +875,8 @@ them.
 
 Before you set it to `false`, check that:
 
+- If you fill the node cache from S3, the cache disk has enough space for
+  the fill and any concurrent writes.
 - The staging volume has room for every restore and checkpoint that can run on
   the node at the same time. PageBroker admits a restore by checking its files'
   total logical size against `stagingBytes` and the volume's free space, but the

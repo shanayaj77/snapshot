@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -28,14 +27,13 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // The adapter uses the real socket framing and concrete client on every path.
-func cacheBrokerSocket(t *testing.T, handle func(*pb.Request) (*pb.Response, error), descriptors ...int) pb.Client {
+func cacheBrokerSocket(t *testing.T, handle func(*pb.Request) (*pb.Response, error)) pb.Client {
 	t.Helper()
 	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "pb.sock"))
 	require.NoError(t, err)
@@ -81,12 +79,7 @@ func cacheBrokerSocket(t *testing.T, handle func(*pb.Request) (*pb.Response, err
 				if err != nil {
 					return err
 				}
-				if len(descriptors) > 0 {
-					header := binary.BigEndian.AppendUint32(nil, uint32(len(data)))
-					if _, _, err := conn.(*net.UnixConn).WriteMsgUnix(header, unix.UnixRights(descriptors...), nil); err != nil {
-						return err
-					}
-				} else if err := binary.Write(conn, binary.BigEndian, uint32(len(data))); err != nil {
+				if err := binary.Write(conn, binary.BigEndian, uint32(len(data))); err != nil {
 					return err
 				}
 				_, err = conn.Write(data)
@@ -170,8 +163,8 @@ func TestPageBrokerAdapterBoundRequests(t *testing.T) {
 					return &pb.Response{Result: &pb.Response_CommitComplete{CommitComplete: &pb.CommitComplete{}}}, nil
 				case req.GetAbort() != nil:
 					return &pb.Response{Result: &pb.Response_Failure{Failure: &pb.Failure{Code: pb.Failure_TRANSACTION_NOT_FOUND.Enum()}}}, nil
-				case req.GetCleanNodeCacheFills() != nil:
-					return &pb.Response{Result: &pb.Response_CleanNodeCacheFillsComplete{CleanNodeCacheFillsComplete: &pb.CleanNodeCacheFillsComplete{}}}, nil
+				case req.GetAbortTrackedNodeCacheFills() != nil:
+					return &pb.Response{Result: &pb.Response_AbortTrackedNodeCacheFillsComplete{AbortTrackedNodeCacheFillsComplete: &pb.AbortTrackedNodeCacheFillsComplete{}}}, nil
 				case req.GetDeleteNodeCacheCopy() != nil:
 					return &pb.Response{Result: &pb.Response_DeleteNodeCacheCopyComplete{DeleteNodeCacheCopyComplete: &pb.DeleteNodeCacheCopyComplete{}}}, nil
 				}
@@ -186,10 +179,10 @@ func TestPageBrokerAdapterBoundRequests(t *testing.T) {
 			assert.EqualValues(t, 27, size)
 			sent := cacheBrokerRequest(t, requests, "fill")
 			assert.Equal(t, "fill-id", sent.GetTransactionId())
-			assert.Equal(t, "directory-uid", sent.GetFillNodeCache().ContentUid)
+			assert.Equal(t, "directory-uid", sent.GetFillNodeCache().ArtifactUid)
 			assert.EqualValues(t, 71, sent.GetFillNodeCache().FreeBytes)
-			assert.Positive(t, sent.GetFillNodeCache().LifetimeSeconds)
-			assert.LessOrEqual(t, sent.GetFillNodeCache().LifetimeSeconds, uint32(60))
+			assert.Positive(t, sent.GetFillNodeCache().TransactionTimeoutSeconds)
+			assert.LessOrEqual(t, sent.GetFillNodeCache().TransactionTimeoutSeconds, uint32(60))
 			source := sent.GetFillNodeCache().Sources[0]
 			assert.Equal(t, "main", source.ContainerName)
 			assert.Equal(t, "opaque-source-uid/elsewhere", source.Artifact.ArtifactHandle)
@@ -202,12 +195,12 @@ func TestPageBrokerAdapterBoundRequests(t *testing.T) {
 			assert.Equal(t, "fill-id", cacheBrokerRequest(t, requests, "commit").GetTransactionId())
 			require.NoError(t, adapter.Abort(t.Context(), "not-staged"))
 			assert.Equal(t, "not-staged", cacheBrokerRequest(t, requests, "abort").GetTransactionId())
-			require.NoError(t, adapter.Clean(t.Context(), "clean-id"))
-			assert.Equal(t, "clean-id", cacheBrokerRequest(t, requests, "clean").GetTransactionId())
-			require.NoError(t, adapter.Delete(t.Context(), "delete-id", "directory-uid"))
+			require.NoError(t, adapter.Clean(t.Context()))
+			assert.Nil(t, cacheBrokerRequest(t, requests, "clean").TransactionId)
+			require.NoError(t, adapter.Delete(t.Context(), "directory-uid"))
 			sent = cacheBrokerRequest(t, requests, "delete")
-			assert.Equal(t, "delete-id", sent.GetTransactionId())
-			assert.Equal(t, "directory-uid", sent.GetDeleteNodeCacheCopy().ContentUid)
+			assert.Nil(t, sent.TransactionId)
+			assert.Equal(t, "directory-uid", sent.GetDeleteNodeCacheCopy().ArtifactUid)
 		})
 	}
 }
@@ -216,20 +209,20 @@ func TestPageBrokerAdapterSafeFailures(t *testing.T) {
 	for _, tc := range []struct {
 		code pb.Failure_Code
 		want error
-	}{{pb.Failure_UNAVAILABLE, errCacheUnavailable}, {pb.Failure_NODE_CACHE_SIZE_LIMIT, errCacheSizeLimit}, {pb.Failure_INSUFFICIENT_STORAGE, errCacheDiskFull}, {pb.Failure_NODE_CACHE_COPY_IN_USE, errCacheCopyInUse}, {pb.Failure_TRANSACTION_CONFLICT, errCacheConflict}, {pb.Failure_ACCESS_DENIED, errCacheStorageRead}, {pb.Failure_OUTCOME_UNKNOWN, errCacheUnavailable}} {
+	}{{pb.Failure_UNAVAILABLE, errCacheUnavailable}, {pb.Failure_NODE_CACHE_SIZE_LIMIT, errCacheSizeLimit}, {pb.Failure_INSUFFICIENT_STORAGE, errCacheDiskFull}, {pb.Failure_NODE_CACHE_COPY_IN_USE, errCacheCopyInUse}, {pb.Failure_NODE_CACHE_COPY_EXISTS, errCacheConflict}, {pb.Failure_TRANSACTION_CONFLICT, errCacheConflict}, {pb.Failure_ACCESS_DENIED, errCacheStorageRead}, {pb.Failure_OUTCOME_UNKNOWN, errCacheUnavailable}} {
 		t.Run(tc.code.String(), func(t *testing.T) {
 			client := cacheBrokerSocket(t, func(*pb.Request) (*pb.Response, error) {
 				return &pb.Response{Result: &pb.Response_Failure{Failure: &pb.Failure{Code: tc.code.Enum(), Message: proto.String("fake-sensitive-credentials")}}}, nil
 			})
 			adapter := &PageBroker{Client: client}
-			err := adapter.Delete(t.Context(), "delete", "uid")
+			err := adapter.Delete(t.Context(), "uid")
 			assert.ErrorIs(t, err, tc.want)
 			assert.NotContains(t, err.Error(), "fake-sensitive")
 		})
 	}
 	t.Run("lost delete reply", func(t *testing.T) {
 		client := cacheBrokerSocket(t, func(*pb.Request) (*pb.Response, error) { return nil, nil })
-		assert.ErrorIs(t, (&PageBroker{Client: client}).Delete(t.Context(), "delete", "uid"), errCacheUnavailable)
+		assert.ErrorIs(t, (&PageBroker{Client: client}).Delete(t.Context(), "uid"), errCacheUnavailable)
 	})
 	t.Run("lost commit reply", func(t *testing.T) {
 		client := cacheBrokerSocket(t, func(*pb.Request) (*pb.Response, error) { return nil, nil })
@@ -503,8 +496,8 @@ func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
 			return nil, errors.New("unexpected repeated broker request")
 		}
 		switch {
-		case request.GetCleanNodeCacheFills() != nil:
-			return &pb.Response{Result: &pb.Response_CleanNodeCacheFillsComplete{CleanNodeCacheFillsComplete: &pb.CleanNodeCacheFillsComplete{}}}, nil
+		case request.GetAbortTrackedNodeCacheFills() != nil:
+			return &pb.Response{Result: &pb.Response_AbortTrackedNodeCacheFillsComplete{AbortTrackedNodeCacheFillsComplete: &pb.AbortTrackedNodeCacheFillsComplete{}}}, nil
 		case request.GetFillNodeCache() != nil:
 			live := &api.SnapshotNodeCache{}
 			if err := h.client.Get(t.Context(), client.ObjectKey{Name: "node-a"}, live); err != nil {
@@ -524,11 +517,11 @@ func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
 	h.controller.broker = &PageBroker{Client: socket, Resolver: adapterResolver(t, false)}
 	h.start()
 	ready := h.status(cacheHasState(api.NodeCacheCopyReady))
-	require.NotNil(t, cacheBrokerRequest(t, requests, "clean").GetCleanNodeCacheFills())
+	require.NotNil(t, cacheBrokerRequest(t, requests, "clean").GetAbortTrackedNodeCacheFills())
 	request := cacheBrokerRequest(t, requests, "fill")
 	require.NotNil(t, request.GetFillNodeCache())
 	require.NotNil(t, cacheBrokerRequest(t, requests, "commit").GetCommit())
-	assert.Equal(t, "physical-uid", request.GetFillNodeCache().ContentUid)
+	assert.Equal(t, "physical-uid", request.GetFillNodeCache().ArtifactUid)
 	assert.Equal(t, "artifacts/physical-uid/containers/main", request.GetFillNodeCache().Sources[0].Artifact.ArtifactHandle)
 	select {
 	case started := <-starts:
@@ -543,35 +536,18 @@ func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
 	assert.Equal(t, int64(27), ready.Status.Used.Value())
 }
 
-func TestPageBrokerInspectionValidatesPhysicalIdentity(t *testing.T) {
-	for _, owner := range []string{"physical-uid", "content-uid"} {
-		t.Run(owner, func(t *testing.T) {
-			fd, err := unix.MemfdCreate("inspection", unix.MFD_ALLOW_SEALING|unix.MFD_CLOEXEC)
-			require.NoError(t, err)
-			file := os.NewFile(uintptr(fd), "fixture")
-			t.Cleanup(func() { file.Close() })
-			length, err := file.WriteString("artifact: {contentUID: " + owner + ", containerName: main}")
-			require.NoError(t, err)
-			_, err = unix.FcntlInt(file.Fd(), unix.F_ADD_SEALS, unix.F_SEAL_SEAL|unix.F_SEAL_GROW|unix.F_SEAL_SHRINK|unix.F_SEAL_WRITE)
-			require.NoError(t, err)
-			socket := cacheBrokerSocket(t, func(req *pb.Request) (*pb.Response, error) {
-				q := req.GetInspectNodeCacheCopy()
-				if q.GetContentUid() != "physical-uid" || q.GetPresenceOnly() {
-					return nil, errors.New("wrong identity or mode")
-				}
-				r := &pb.InspectNodeCacheCopyComplete{State: pb.InspectNodeCacheCopyComplete_MANAGED, SizeBytes: 100, Manifests: []*pb.InspectNodeCacheCopyComplete_Manifest{{ContainerName: "main", Length: uint64(length)}}}
-				return &pb.Response{Result: &pb.Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: r}}, nil
-			}, fd)
-			adapter := PageBroker{Client: socket}
-			status, err := adapter.Inspect(t.Context(), "physical-uid")
-			if owner == "physical-uid" {
-				require.NoError(t, err)
-				require.Equal(t, CopyStatus{State: CopyPresent, Size: 100, Containers: []string{"main"}}, status)
-			} else {
-				require.ErrorIs(t, err, errCacheInvalidCopy)
-			}
-		})
-	}
+func TestPageBrokerInspectionUsesPhysicalIdentityAndSize(t *testing.T) {
+	socket := cacheBrokerSocket(t, func(req *pb.Request) (*pb.Response, error) {
+		if req.GetInspectNodeCacheCopy().GetArtifactUid() != "physical-uid" || req.TransactionId != nil {
+			return nil, errors.New("unexpected inspection request")
+		}
+		r := &pb.InspectNodeCacheCopyComplete{State: pb.NodeCacheCopyState_MANAGED, SizeBytes: 100}
+		return &pb.Response{Result: &pb.Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: r}}, nil
+	})
+	adapter := PageBroker{Client: socket}
+	status, err := adapter.Inspect(t.Context(), "physical-uid")
+	require.NoError(t, err)
+	require.Equal(t, CopyStatus{State: CopyPresent, Size: 100}, status)
 }
 
 func TestPageBrokerInspectionClassifiesAccessDenial(t *testing.T) {
@@ -597,18 +573,21 @@ func TestPageBrokerInspectionClassifiesAccessDenial(t *testing.T) {
 
 func TestPageBrokerInspectionStates(t *testing.T) {
 	for _, tc := range []struct {
-		state       pb.InspectNodeCacheCopyComplete_State
+		state       pb.NodeCacheCopyState
 		full, probe CopyState
 	}{
-		{pb.InspectNodeCacheCopyComplete_ABSENT, CopyAbsent, CopyAbsent},
-		{pb.InspectNodeCacheCopyComplete_REMOVING, CopyRemoving, CopyRemoving},
-		{pb.InspectNodeCacheCopyComplete_UNMANAGED, CopyBlocked, CopyUnknown},
-		{pb.InspectNodeCacheCopyComplete_PRESENT, CopyUnknown, CopyPresent},
-		{pb.InspectNodeCacheCopyComplete_MANAGED, CopyUnknown, CopyUnknown}, // Missing manifest descriptor.
-		{pb.InspectNodeCacheCopyComplete_State(99), CopyUnknown, CopyUnknown},
+		{pb.NodeCacheCopyState_ABSENT, CopyAbsent, CopyAbsent},
+		{pb.NodeCacheCopyState_DELETION_PENDING, CopyRemoving, CopyRemoving},
+		{pb.NodeCacheCopyState_UNMANAGED, CopyBlocked, CopyUnknown},
+		{pb.NodeCacheCopyState_PRESENT, CopyUnknown, CopyPresent},
+		{pb.NodeCacheCopyState_MANAGED, CopyPresent, CopyUnknown},
+		{pb.NodeCacheCopyState(99), CopyUnknown, CopyUnknown},
 	} {
 		t.Run(tc.state.String(), func(t *testing.T) {
 			socket := cacheBrokerSocket(t, func(req *pb.Request) (*pb.Response, error) {
+				if req.GetProbeNodeCacheCopy() != nil {
+					return &pb.Response{Result: &pb.Response_ProbeNodeCacheCopyComplete{ProbeNodeCacheCopyComplete: &pb.ProbeNodeCacheCopyComplete{State: tc.state}}}, nil
+				}
 				result := &pb.InspectNodeCacheCopyComplete{State: tc.state}
 				return &pb.Response{Result: &pb.Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: result}}, nil
 			})

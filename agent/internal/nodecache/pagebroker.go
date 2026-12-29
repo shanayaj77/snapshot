@@ -30,8 +30,8 @@ var _ Broker = (*PageBroker)(nil)
 func (b *PageBroker) StoreReady() bool {
 	return b.Resolver != nil && b.Resolver.Source != nil && b.Resolver.Source.Synced()
 }
-func (b *PageBroker) Clean(ctx context.Context, id string) error {
-	return brokerFailure(b.Client.CleanNodeCacheFills(ctx, id))
+func (b *PageBroker) Clean(ctx context.Context) error {
+	return brokerFailure(b.Client.AbortTrackedNodeCacheFills(ctx))
 }
 func (b *PageBroker) Commit(ctx context.Context, id string) error {
 	return brokerFailure(b.Client.Commit(ctx, id))
@@ -39,38 +39,28 @@ func (b *PageBroker) Commit(ctx context.Context, id string) error {
 func (b *PageBroker) Abort(ctx context.Context, id string) error {
 	return brokerFailure(b.Client.Abort(ctx, id))
 }
-func (b *PageBroker) Delete(ctx context.Context, id, artifactUID string) error {
-	return brokerFailure(b.Client.DeleteNodeCacheCopy(ctx, id, artifactUID))
+func (b *PageBroker) Delete(ctx context.Context, artifactUID string) error {
+	return brokerFailure(b.Client.DeleteNodeCacheCopy(ctx, artifactUID))
 }
 
-// Inspect validates the manifest of each container against the physical UID.
+// Inspect reports ownership and size for the physical artifact UID.
 func (b *PageBroker) Inspect(ctx context.Context, uid string) (CopyStatus, error) {
-	result, err := b.Client.InspectNodeCacheCopy(ctx, uuid.NewString(), uid, "", func(name string, data []byte) error {
-		return validateCacheManifest(uid, name, data)
-	})
+	result, err := b.Client.InspectNodeCacheCopy(ctx, uid)
 	if err != nil {
 		var failure *pagebroker.FailureError
-		switch {
-		case errors.Is(err, errCacheInvalidCopy):
-			return CopyStatus{}, errCacheInvalidCopy
-		case errors.As(err, &failure) && failure.Code() == pagebroker.Failure_ACCESS_DENIED:
+		if errors.As(err, &failure) && failure.Code() == pagebroker.Failure_ACCESS_DENIED {
 			return CopyStatus{}, errInspectionDenied
-		default:
-			return CopyStatus{}, brokerFailure(err)
 		}
+		return CopyStatus{}, brokerFailure(err)
 	}
 	switch result.State {
-	case pagebroker.InspectNodeCacheCopyComplete_ABSENT:
+	case pagebroker.NodeCacheCopyState_ABSENT:
 		return CopyStatus{State: CopyAbsent}, nil
-	case pagebroker.InspectNodeCacheCopyComplete_MANAGED:
-		status := CopyStatus{State: CopyPresent, Size: result.SizeBytes}
-		for _, manifest := range result.Manifests {
-			status.Containers = append(status.Containers, manifest.ContainerName)
-		}
-		return status, nil
-	case pagebroker.InspectNodeCacheCopyComplete_UNMANAGED:
+	case pagebroker.NodeCacheCopyState_MANAGED:
+		return CopyStatus{State: CopyPresent, Size: result.SizeBytes}, nil
+	case pagebroker.NodeCacheCopyState_UNMANAGED:
 		return CopyStatus{State: CopyBlocked}, nil
-	case pagebroker.InspectNodeCacheCopyComplete_REMOVING:
+	case pagebroker.NodeCacheCopyState_DELETION_PENDING:
 		return CopyStatus{State: CopyRemoving}, nil
 	default:
 		return CopyStatus{}, errCacheUnavailable
@@ -79,16 +69,16 @@ func (b *PageBroker) Inspect(ctx context.Context, uid string) (CopyStatus, error
 
 // Probe reports presence without validating the contents of a copy.
 func (b *PageBroker) Probe(ctx context.Context, uid, container string) (CopyState, error) {
-	r, err := b.Client.InspectNodeCacheCopy(ctx, uuid.NewString(), uid, container, nil)
+	r, err := b.Client.ProbeNodeCacheCopy(ctx, uid, container)
 	if err != nil {
 		return CopyUnknown, brokerFailure(err)
 	}
 	switch r.State {
-	case pagebroker.InspectNodeCacheCopyComplete_ABSENT:
+	case pagebroker.NodeCacheCopyState_ABSENT:
 		return CopyAbsent, nil
-	case pagebroker.InspectNodeCacheCopyComplete_PRESENT:
+	case pagebroker.NodeCacheCopyState_PRESENT:
 		return CopyPresent, nil
-	case pagebroker.InspectNodeCacheCopyComplete_REMOVING:
+	case pagebroker.NodeCacheCopyState_DELETION_PENDING:
 		return CopyRemoving, nil
 	default:
 		return CopyUnknown, errCacheUnavailable
@@ -227,7 +217,7 @@ func brokerFailure(err error) error {
 			return errCacheDiskFull
 		case pagebroker.Failure_NODE_CACHE_COPY_IN_USE:
 			return errCacheCopyInUse
-		case pagebroker.Failure_TRANSACTION_CONFLICT:
+		case pagebroker.Failure_NODE_CACHE_COPY_EXISTS, pagebroker.Failure_TRANSACTION_CONFLICT:
 			return errCacheConflict
 		case pagebroker.Failure_STORAGE_ERROR, pagebroker.Failure_STORE_MISMATCH, pagebroker.Failure_ACCESS_DENIED, pagebroker.Failure_STORAGE_UNAVAILABLE, pagebroker.Failure_ARTIFACT_NOT_FOUND, pagebroker.Failure_ARTIFACT_CORRUPT, pagebroker.Failure_UNSUPPORTED_ARTIFACT:
 			return errCacheStorageRead

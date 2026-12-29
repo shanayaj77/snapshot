@@ -241,7 +241,7 @@ func (c *Controller) transferCopy(ctx context.Context, op *operation, deadline t
 			return outcome{fill: fillPublished, size: size}
 		}
 	}
-	return c.abort(ctx, op, request.Containers, err, commitAttempted, deadline)
+	return c.abort(ctx, op, err, commitAttempted, deadline)
 }
 
 // A failed source lookup can hide a complete copy that Stage never had a chance to find.
@@ -249,11 +249,11 @@ func (c *Controller) requestFailure(ctx context.Context, op *operation, request 
 	if op.destinationChecked || len(request.Containers) == 0 && !errors.Is(err, errContentRead) {
 		return failedFill(ctx, err)
 	}
-	found := c.inspectCopy(ctx, op.snapshot.ArtifactUID, request.Containers)
+	found := c.inspectCopy(ctx, op.snapshot.ArtifactUID)
 	if found.State != CopyPresent {
 		return failedFill(ctx, err)
 	}
-	// Recovery must verify the expected containers once the API answers.
+	// Confirm the selection still names this artifact when the API answers.
 	if len(request.Containers) == 0 {
 		return outcome{fill: fillUncertain}
 	}
@@ -284,7 +284,7 @@ func failedFill(ctx context.Context, err error) outcome {
 }
 
 // Only a lost Commit can leave a new publication behind. A conflict can reveal an older copy.
-func (c *Controller) abort(ctx context.Context, op *operation, containers []string, err error, commitAttempted bool, deadline time.Time) outcome {
+func (c *Controller) abort(ctx context.Context, op *operation, err error, commitAttempted bool, deadline time.Time) outcome {
 	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheBrokerCallTimeout)
 	defer cancel()
 	conflict := errors.Is(err, errCacheConflict)
@@ -304,9 +304,9 @@ func (c *Controller) abort(ctx context.Context, op *operation, containers []stri
 			return failedFill(ctx, err)
 		}
 	}
-	found := c.inspectCopy(abortCtx, op.snapshot.ArtifactUID, containers)
+	found := c.inspectCopy(abortCtx, op.snapshot.ArtifactUID)
 	if !commitAttempted && found.State == CopyRemoving {
-		found = c.waitForRemoval(ctx, op, containers, deadline)
+		found = c.waitForRemoval(ctx, op, deadline)
 	}
 	switch {
 	case found.State == CopyPresent:
@@ -320,7 +320,7 @@ func (c *Controller) abort(ctx context.Context, op *operation, containers []stri
 }
 
 // Only an explicit pending deletion can delay a refused Stage. Keep the original deadline.
-func (c *Controller) waitForRemoval(ctx context.Context, op *operation, containers []string, deadline time.Time) finding {
+func (c *Controller) waitForRemoval(ctx context.Context, op *operation, deadline time.Time) finding {
 	for {
 		left, err := c.checkDeadline(ctx, op, deadline)
 		if err != nil {
@@ -336,7 +336,7 @@ func (c *Controller) waitForRemoval(ctx context.Context, op *operation, containe
 		if _, err := c.checkDeadline(ctx, op, deadline); err != nil {
 			return finding{err: err}
 		}
-		found := c.inspectCopy(ctx, op.snapshot.ArtifactUID, containers)
+		found := c.inspectCopy(ctx, op.snapshot.ArtifactUID)
 		if found.State != CopyRemoving {
 			return found
 		}

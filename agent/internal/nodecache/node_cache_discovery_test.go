@@ -181,6 +181,8 @@ func TestCacheSlowInspectionsDoNotStarveGrantedUID(t *testing.T) {
 func addNamedInspectionWitness(t *testing.T, h *cacheHarness, name string) {
 	t.Helper()
 	_, content := cacheFixture(false)
+	// Trigger the metadata read without adding a Ready row to the accounting.
+	content.Spec.Source.PodRef.Containers = nil
 	content.Name = name
 	content.UID = ktypes.UID(name)
 	require.NoError(t, h.client.Create(context.Background(), content))
@@ -272,7 +274,7 @@ func TestCacheGrantReusesDiscoveryAcrossStoreRetry(t *testing.T) {
 }
 
 func TestCacheStaleGrantProbeRechecksPlacedCopy(t *testing.T) {
-	for _, kind := range []string{"managed", "manual", "wrong UID", "detached"} {
+	for _, kind := range []string{"managed", "manual", "mismatched manifest", "detached"} {
 		t.Run(kind, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				obj, content := cacheFixture(false)
@@ -288,7 +290,7 @@ func TestCacheStaleGrantProbeRechecksPlacedCopy(t *testing.T) {
 				synctest.Wait()
 				require.Equal(t, []string{"content-uid"}, h.broker.inspected())
 				uid := "content-uid"
-				if kind == "wrong UID" {
+				if kind == "mismatched manifest" {
 					uid = "other"
 				}
 				path := writeManagedCopy(t, h.broker.basePath, "content-uid", uid, "main")
@@ -307,7 +309,7 @@ func TestCacheStaleGrantProbeRechecksPlacedCopy(t *testing.T) {
 				require.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
 				require.DirExists(t, path)
 				switch kind {
-				case "managed":
+				case "managed", "mismatched manifest":
 					require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, row.State)
 					require.Positive(t, live.Status.Used.Value())
 				case "detached":
