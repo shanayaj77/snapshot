@@ -128,8 +128,7 @@ class ScopedRemoveStagingHook {
 // before destroying the hook or the objects captured by its callback.
 class ScopedProcessRemoveStagingHook {
  public:
-  explicit ScopedProcessRemoveStagingHook(std::function<void(const Path&)> hook,
-      std::function<void(const Path&)> completed = {});
+  explicit ScopedProcessRemoveStagingHook(std::function<void(const Path&)> hook);
   ~ScopedProcessRemoveStagingHook();
 };
 

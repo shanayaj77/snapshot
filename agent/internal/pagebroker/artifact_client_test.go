@@ -750,7 +750,6 @@ func TestNodeCacheInspectionRejectsUnexpectedDescriptor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
 	client := artifactTestServer(t, func(conn net.Conn, req *Request) error {
 		msg, err := proto.Marshal(replyFor(req, &Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: &InspectNodeCacheCopyComplete{State: NodeCacheCopyState_MANAGED}}))
 		if err != nil {
@@ -759,7 +758,7 @@ func TestNodeCacheInspectionRejectsUnexpectedDescriptor(t *testing.T) {
 		return writeRequest(conn.(*net.UnixConn), msg, []*os.File{file})
 	})
 	if _, err = client.InspectNodeCacheCopy(t.Context(), "uid"); err == nil || !strings.Contains(err.Error(), "unexpected PageBroker response descriptors") {
-		t.Fatalf("expected descriptor rejection, got %v", err)
+		t.Errorf("expected descriptor rejection, got %v", err)
 	}
 	if err := file.Close(); err != nil {
 		t.Fatal(err)

@@ -303,7 +303,7 @@ func (c Client) AbortTrackedNodeCacheFills(ctx context.Context) error {
 		return err
 	}
 	if response.GetAbortTrackedNodeCacheFillsComplete() == nil {
-		return fmt.Errorf("unexpected PageBroker node cache clean response")
+		return fmt.Errorf("unexpected PageBroker response to AbortTrackedNodeCacheFills")
 	}
 	return nil
 }
