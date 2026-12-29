@@ -259,12 +259,10 @@ one such `PodSnapshot` and names it in the policy.
 The coordinator records the directory UID of each copy in
 `spec.snapshots[].artifactUID`. For a native copy, this is the content UID.
 
-The manifest of an imported copy names the content of the cluster that took the
-snapshot. The artifact handle of an imported content names the same UID:
-`artifacts/<uid>/containers/<container>`. For an imported content, the cache
-controller and the restore use the UID in the handle where they use the UID
-of the content today: for the directory of the copy and for the comparison
-with the manifest. The check of SNEP-1001 does not change.
+For imported content, the artifact handle names the original content UID
+in `artifacts/<uid>/containers/<container>`. The controller uses this UID
+for the cache directory. At restore, the agent checks the manifest against
+this UID and the requested container. The check of SNEP-1001 does not change.
 
 The directory UID can contain up to 256 ASCII characters. The temporary
 name `<uid>.<transaction-id>` must also fit the node filesystem. With a
@@ -386,13 +384,16 @@ A restore never sees a partial copy, because the copy appears under
 `artifacts/` in one step. A failed or cancelled fill deletes its temporary
 directory.
 
-After a restart or a lost commit reply, the controller can recover a managed
-copy without a download. PageBroker checks the ownership marker and file
-types. It reports the size and returns each container's manifest. The
-controller checks the directory UID and container names in the manifests
-before it reports the copy as `Ready`. Recovery does not verify payload
-contents. If a manual copy occupies the path, the fill fails and leaves
-the files in place.
+After a restart or a lost commit reply, the controller asks PageBroker to
+inspect the artifact UID directly. PageBroker checks the ownership marker
+and directory layout. It reports the copy state and, for a managed copy,
+the size. The controller can then recover the copy as `Ready` without
+downloading it again. A manual copy blocks the fill and stays in place.
+
+Recovery trusts the atomic rename. It does not read manifests or verify
+file contents. A managed copy with a mismatched manifest can become
+`Ready` and fail at restore. A presence check alone never establishes
+ownership.
 
 **Size limit.**
 
@@ -445,6 +446,9 @@ for a published copy.
    one step. PageBroker then removes only the renamed tree.
 4. Space becomes available as files are removed. Delete succeeds only after
    cleanup finishes. The cache controller then removes the status row.
+   If cleanup fails, PageBroker returns the error and leaves the detached
+   tree. The controller can repeat the authorized Delete on reconciliation.
+   PageBroker has no background deletion worker.
 
 The cache controller removes a copy only when it can read the node cache
 object of its node. When it cannot, or when the object does not exist, it
@@ -481,16 +485,16 @@ The agent and PageBroker inspect the copy involved in a restore, fill, or
 removal. Recovery can also inspect the reserved `.fill/` and `.delete/`
 directories. It never scans published copies to decide which to delete.
 
-Managed PageBroker establishes recovery before serving work. Its recovery
-worker removes interrupted fills before admitting new fills. It finishes
-only already renamed trees under `.delete/`, with each UID protected from
-concurrent publication. A blocked cleanup does not stop unrelated restores.
-Cleanup errors stay visible and retryable. Manual caches have no startup sweep.
+Before serving requests, PageBroker makes one pass over `.fill/` and
+`.delete/` on a writable cache. It removes unfinished fills and detached
+copies. It leaves published copies and read-only caches untouched. A slow
+filesystem can delay startup. If cleanup fails, PageBroker logs the error
+and continues startup. Leftover files use disk space and a detached copy
+blocks publication under the same UID until cleanup succeeds.
 
-After an agent restart, the cache controller calls `CleanNodeCacheFills` to
-cancel and drain old fills. Active readers stay protected. If PageBroker
-restarts, it cleans up interrupted fills even when it no longer knows the
-transaction. Atomic rename does not guarantee durability after power loss.
+After an agent restart, the controller calls `AbortTrackedNodeCacheFills`
+to cancel and drain old fills. Active readers stay protected. Atomic rename
+does not guarantee durability after power loss.
 
 Before starting new work, the controller checks the recorded state against
 the result on disk. A timestamp alone cannot show that a fill stopped.
@@ -498,7 +502,7 @@ the result on disk. A timestamp alone cannot show that a fill stopped.
 | State | What the cache controller does after restart |
 | --- | --- |
 | `Pending` | Check selection, source, and retry time before filling. |
-| `Filling` | Recover a valid published copy as `Ready`. Otherwise count the interruption once, even if the agent stopped before it called PageBroker. |
+| `Filling` | Recover a published managed copy as `Ready`. Otherwise count the interruption once, even if the agent stopped before it called PageBroker. |
 | `Ready` | Keep the copy if selected. Otherwise start removal. |
 | `Removing` | Resume removal. Keep the size in use until PageBroker confirms cleanup. |
 | `Failed` | Keep the failure until a retry or reset allowed by [Fill](#fill). |
@@ -775,18 +779,21 @@ by two policies lists both names.
 Agent tests use a fake PageBroker for fill and removal. They check that
 only state changes update `lastTransitionTime` and an interrupted fill
 counts once. They also cover an imported content: its copy is in the
-directory that the UID in the artifact handle names, a copy whose manifest
-names another UID is refused, and a directory that two contents share stays
-until the last of them is removed. Chart tests cover the new values, the
+directory named by the artifact handle. A shared directory stays until
+the last content releases it. Restore tests reject a manifest that names
+another UID. Chart tests cover the new values, the
 mount, and the permissions.
 PageBroker tests cover S3 fills sharing local S3 transaction slots with
 restores. A full byte budget with a free slot still admits a fill. Zero or
 busy slots refuse before S3 I/O. Fills consume no tmpfs staging bytes.
 
 Removal tests fail or stop work before rename, after rename, and halfway
-through cleanup, including after the manifest is gone. A fresh broker resumes
-only detached trees. Retries with the same or a new transaction ID finish
-cleanup. Both-path conflicts, unsafe entries, and rename errors preserve data.
+through cleanup, including after the manifest is gone. Before rename,
+a failure leaves the copy published. After rename, the controller keeps
+the size in use until cleanup succeeds. A fresh broker clears detached
+trees on a writable cache. After a lost reply, an authorized Delete with
+a new request ID and no transaction ID succeeds if both paths are absent.
+Conflicting paths, unsafe entries and rename errors preserve data.
 Overlapping artifact roots also acquire readers. A blocked cleanup on one UID
 leaves another UID usable. Tests retain accounting and exclusion through agent
 and broker restarts, lost replies, status conflicts, and object replacement.
@@ -799,6 +806,8 @@ PVC store and for an S3 store, unless it names one.
   Disabling management leaves the files on disk.
 - A manual copy at the destination stays untouched. The controller never
   reports it as `Ready`.
+- Restart with a published managed copy. The controller recovers its size
+  without another download. PageBroker clears both private directories.
 - Withdraw a selection during a fill and restart the agent. The copy is gone
   afterward. The test does not force the order of publication and withdrawal.
 - PVC store, two nodes: with timely API responses and healthy agents,
