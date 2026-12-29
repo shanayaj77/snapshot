@@ -1497,12 +1497,11 @@ class CacheDaemonProcess {
 };
 
 DaemonOptions
-CacheDaemonOptions(const Path& root, bool managed)
+CacheDaemonOptions(const Path& root)
 {
   const std::vector<std::string> arguments{
       (root / "pagebroker.sock").string(), (root / "staging").string(), (root / "storage").string(),
-      "--custom-storage-engine", "off", "--node-cache-root", (root / "cache").string(),
-      "--manage-node-cache", managed ? "on" : "off"};
+      "--custom-storage-engine", "off", "--node-cache-root", (root / "cache").string()};
   const std::vector<std::string_view> views(arguments.begin(), arguments.end());
   return ParseDaemonOptions(views);
 }
@@ -1525,128 +1524,53 @@ CacheRequest(const DaemonOptions& options, const Request& request)
   return ReadResponse(socket.get());
 }
 
-bool
-WaitForFillRecovery(const DaemonOptions& options, const Request& clean)
-{
-  using namespace std::chrono_literals;
-  const auto deadline = std::chrono::steady_clock::now() + 5s;
-  do {
-    const auto reply = CacheRequest(options, clean);
-    if (!reply || reply->failure().code() != Failure::UNAVAILABLE)
-      return reply && reply->has_clean_node_cache_fills_complete();
-    std::this_thread::sleep_for(10ms);
-  } while (std::chrono::steady_clock::now() < deadline);
-  return false;
-}
 }  // namespace
 
-TEST(DaemonNodeCacheTest, ManagedStartupRefusesCleanAndFillUntilInterruptedWorkIsGone)
+TEST(DaemonNodeCacheTest, CacheMaintenanceUsesOnlyRequestIDs)
 {
   test::TemporaryDirectory root;
-  const auto options = CacheDaemonOptions(root.path(), true);
-  const auto interrupted = options.node_cache_root / ".fill/content-uid.old";
-  fs::create_directories(interrupted);
-  std::ofstream(interrupted / "image") << "partial";
+  const auto options = CacheDaemonOptions(root.path());
+  fs::create_directories(options.node_cache_root);
   test::RequestBuilder requests;
-  auto clean = requests.RequestFor("clean");
-  clean.mutable_clean_node_cache_fills();
   auto fill = requests.RequestFor("new");
   test::ConfigureCacheFill(fill, options.storage_root);
-
-  int events[2], releases[2];
-  ASSERT_EQ(pipe(events), 0);
-  FileDescriptor event_read(events[0]), event_write(events[1]);
-  ASSERT_EQ(pipe(releases), 0);
-  FileDescriptor release_read(releases[0]), release_write(releases[1]);
-  test::ScopedProcessRemoveStagingHook hook([&](const Path& path) {
-    if (path == interrupted) {
-      const char event = 's';
-      if (write(event_write.get(), &event, 1) != 1 || !ReadCacheCleanupEvent(release_read.get()))
-        _exit(100);
-    }
-  });
   CacheDaemonProcess daemon(options);
-  ASSERT_TRUE(ReadCacheCleanupEvent(event_read.get()));
-  auto inspect = requests.RequestFor("inspect-startup");
-  auto* probe = inspect.mutable_inspect_node_cache_copy();
-  probe->set_content_uid("fill-uid");
-  probe->set_presence_only(true);
-  const auto refused_inspect = CacheRequest(options, inspect);
-  const auto refused_clean = CacheRequest(options, clean);
-  const auto refused_fill = CacheRequest(options, fill);
-  EXPECT_TRUE(fs::exists(interrupted));
-  EXPECT_FALSE(fs::exists(options.node_cache_root / ".fill/fill-uid.new"));
-  const char release = 'r';
-  ASSERT_EQ(write(release_write.get(), &release, 1), 1);
-  ASSERT_TRUE(refused_inspect);
-  EXPECT_EQ(refused_inspect->failure().code(), Failure::UNAVAILABLE);
-  ASSERT_TRUE(refused_clean && refused_fill);
-  EXPECT_EQ(refused_clean->failure().code(), Failure::UNAVAILABLE);
-  EXPECT_EQ(refused_fill->failure().code(), Failure::UNAVAILABLE);
-
-  ASSERT_TRUE(WaitForFillRecovery(options, clean));
-  EXPECT_FALSE(fs::exists(interrupted));
   const auto staged = CacheRequest(options, fill);
   ASSERT_TRUE(staged && staged->has_fill_node_cache_complete());
-  auto commit = requests.RequestFor(fill.transaction_id());
-  commit.mutable_commit();
-  const auto committed = CacheRequest(options, commit);
+  fill.mutable_commit();
+  const auto committed = CacheRequest(options, fill);
   ASSERT_TRUE(committed && committed->has_commit_complete());
-  EXPECT_TRUE(fs::is_regular_file(options.node_cache_root / "artifacts/fill-uid/containers/main/image"));
-  probe->set_container_name("main");
-  const auto present = CacheRequest(options, inspect);
+
+  Request query;
+  query.set_request_id("probe");
+  query.mutable_probe_node_cache_copy()->set_artifact_uid("fill-uid");
+  const auto present = CacheRequest(options, query);
   ASSERT_TRUE(present);
-  EXPECT_EQ(present->inspect_node_cache_copy_complete().state(), v1::InspectNodeCacheCopyComplete::PRESENT);
-}
+  EXPECT_EQ(present->probe_node_cache_copy_complete().state(), v1::PRESENT);
+  EXPECT_FALSE(present->has_transaction_id());
 
-TEST(DaemonNodeCacheTest, ManagedStartupRejectsASymlinkedFillRootAndRetries)
-{
-  test::TemporaryDirectory root;
-  const auto options = CacheDaemonOptions(root.path(), true);
-  const auto outside = root.path() / "outside";
-  fs::create_directories(outside / "work");
-  std::ofstream(outside / "work/keep") << "keep";
-  const auto detached = options.node_cache_root / ".delete/other";
-  fs::create_directories(detached);
-  const auto fills = options.node_cache_root / ".fill";
-  fs::create_directory_symlink(outside, fills);
+  query.set_request_id("inspect");
+  query.mutable_inspect_node_cache_copy()->set_artifact_uid("fill-uid");
+  const auto inspected = CacheRequest(options, query);
+  ASSERT_TRUE(inspected);
+  EXPECT_EQ(inspected->inspect_node_cache_copy_complete().state(), v1::MANAGED);
+  EXPECT_EQ(inspected->inspect_node_cache_copy_complete().size_bytes(), staged->fill_node_cache_complete().size_bytes());
 
-  // Detached cleanup runs after the worker has attempted the fill sweep.
-  int events[2];
-  ASSERT_EQ(pipe(events), 0);
-  FileDescriptor event_read(events[0]), event_write(events[1]);
-  test::ScopedProcessRemoveStagingHook hook([](const Path&) {}, [&](const Path& path) {
-    const char event = 'd';
-    if (path == detached && write(event_write.get(), &event, 1) != 1)
-      _exit(100);
-  });
-  CacheDaemonProcess daemon(options);
-  ASSERT_TRUE(ReadCacheCleanupEvent(event_read.get()));
-  test::RequestBuilder requests;
-  auto clean = requests.RequestFor("clean");
-  clean.mutable_clean_node_cache_fills();
-  const auto refused = CacheRequest(options, clean);
-  ASSERT_TRUE(refused);
-  EXPECT_EQ(refused->failure().code(), Failure::UNAVAILABLE);
-  auto fill = requests.RequestFor("after-link");
-  test::ConfigureCacheFill(fill, options.storage_root);
-  const auto blocked = CacheRequest(options, fill);
-  ASSERT_TRUE(blocked);
-  EXPECT_EQ(blocked->failure().code(), Failure::UNAVAILABLE);
-  EXPECT_TRUE(fs::is_regular_file(outside / "work/keep"));
-  ASSERT_TRUE(fs::is_symlink(fills));
-  fs::remove(fills);
-  fs::create_directory(fills);
-  ASSERT_TRUE(WaitForFillRecovery(options, clean));
-  const auto staged = CacheRequest(options, fill);
-  ASSERT_TRUE(staged && staged->has_fill_node_cache_complete());
-  EXPECT_TRUE(fs::is_regular_file(outside / "work/keep"));
+  query.set_request_id("abort-fills");
+  query.mutable_abort_tracked_node_cache_fills();
+  const auto drained = CacheRequest(options, query);
+  EXPECT_TRUE(drained && drained->has_abort_tracked_node_cache_fills_complete());
+
+  query.set_request_id("delete");
+  query.mutable_delete_node_cache_copy()->set_artifact_uid("fill-uid");
+  const auto deleted = CacheRequest(options, query);
+  EXPECT_TRUE(deleted && deleted->has_delete_node_cache_copy_complete());
 }
 
 TEST(DaemonNodeCacheTest, ManagedRestartFinishesTheRealDetachedCopy)
 {
   test::TemporaryDirectory root;
-  const auto options = CacheDaemonOptions(root.path(), true);
+  const auto options = CacheDaemonOptions(root.path());
   const auto published = options.node_cache_root / "artifacts/content-uid";
   const auto detached = options.node_cache_root / ".delete/content-uid";
   const auto manual = options.node_cache_root / "artifacts/manual/containers/main";
@@ -1674,7 +1598,8 @@ TEST(DaemonNodeCacheTest, ManagedRestartFinishesTheRealDetachedCopy)
     ASSERT_GE(socket, 0);
     FileDescriptor connection(socket);
     auto request = requests.RequestFor("interrupted-delete");
-    request.mutable_delete_node_cache_copy()->set_content_uid("content-uid");
+    request.clear_transaction_id();
+    request.mutable_delete_node_cache_copy()->set_artifact_uid("content-uid");
     const auto bytes = request.SerializeAsString();
     ASSERT_TRUE(SendFrame(socket, bytes.size(), bytes));
     ASSERT_TRUE(ReadCacheCleanupEvent(event_read.get()));
@@ -1693,92 +1618,18 @@ TEST(DaemonNodeCacheTest, ManagedRestartFinishesTheRealDetachedCopy)
   // A published replacement must survive detached-only recovery.
   fs::create_directories(published / "containers/main");
   std::ofstream(published / "containers/main/replacement") << "new copy";
-  int releases[2];
-  ASSERT_EQ(pipe(releases), 0);
-  FileDescriptor release_read(releases[0]), release_write(releases[1]);
-  {
-    test::ScopedProcessRemoveStagingHook hook([&](const Path& path) {
-      if (path == detached) {
-        const char event = 'r';
-        close(event_read.get());
-        close(release_write.get());
-        if (write(event_write.get(), &event, 1) != 1 || !ReadCacheCleanupEvent(release_read.get()))
-          _exit(100);
-      }
-    }, [&](const Path& path) {
-      const char event = 'd';
-      if (path == detached && write(event_write.get(), &event, 1) != 1)
-        _exit(100);
-    });
-    CacheDaemonProcess restarted(options);
-    release_read = FileDescriptor(-1);
-    event_write = FileDescriptor(-1);
-    ASSERT_TRUE(ReadCacheCleanupEvent(event_read.get()));
-    // A detached copy does not delay unrelated fills or restores.
-    auto clean = requests.RequestFor("clean");
-    clean.mutable_clean_node_cache_fills();
-    const auto cleaned = CacheRequest(options, clean);
-    EXPECT_TRUE(cleaned && cleaned->has_clean_node_cache_fills_complete());
-    const int socket = Connect(options.socket_path);
-    ASSERT_GE(socket, 0);
-    FileDescriptor connection(socket);
-    auto request = requests.RequestFor("manual-reader");
-    Configure(request.mutable_direct_restore()->mutable_source(),
-        request.mutable_direct_restore()->mutable_io_engine(), manual);
-    const auto bytes = request.SerializeAsString();
-    ASSERT_TRUE(SendFrame(socket, bytes.size(), bytes));
-    const auto response = ReadResponse(socket);
-    ASSERT_TRUE(response.has_value());
-    EXPECT_TRUE(response->has_direct_restore_ready()) << response->DebugString();
-    auto commit = requests.RequestFor(request.transaction_id());
-    commit.mutable_commit();
-    const int commit_socket = Connect(options.socket_path);
-    ASSERT_GE(commit_socket, 0);
-    FileDescriptor commit_connection(commit_socket);
-    const auto commit_bytes = commit.SerializeAsString();
-    ASSERT_TRUE(SendFrame(commit_socket, commit_bytes.size(), commit_bytes));
-    const auto committed = ReadResponse(commit_socket);
-    ASSERT_TRUE(committed.has_value());
-    EXPECT_TRUE(committed->has_commit_complete()) << committed->DebugString();
-    EXPECT_TRUE(fs::exists(detached / "containers/main/image"));
-    const char release = 'r';
-    ASSERT_EQ(write(release_write.get(), &release, 1), 1);
-    ASSERT_TRUE(ReadCacheCleanupEvent(event_read.get()));
-    connection = FileDescriptor(-1);
-    const auto status = restarted.Stop();
-    ASSERT_TRUE(WIFEXITED(status));
-    EXPECT_EQ(WEXITSTATUS(status), static_cast<int>(ExitCode::SUCCESS));
-  }
-  EXPECT_FALSE(fs::exists(detached));
-  EXPECT_FALSE(fs::exists(interrupted_fill));
+  CacheDaemonProcess restarted(options);
+  Request query;
+  query.set_request_id("after-restart");
+  query.mutable_probe_node_cache_copy()->set_artifact_uid("content-uid");
+  const auto reply = CacheRequest(options, query);
+  ASSERT_TRUE(reply);
+  EXPECT_EQ(reply->probe_node_cache_copy_complete().state(), v1::PRESENT);
+  EXPECT_FALSE(fs::exists(options.node_cache_root / ".delete"));
+  EXPECT_FALSE(fs::exists(options.node_cache_root / ".fill"));
   EXPECT_TRUE(fs::exists(published / "containers/main/replacement"));
   EXPECT_TRUE(fs::exists(manual / "image"));
-}
-
-TEST(DaemonNodeCacheTest, ManualModeLeavesReservedWorkAndPublishedCopies)
-{
-  test::TemporaryDirectory root;
-  const auto options = CacheDaemonOptions(root.path(), false);
-  const auto detached = options.node_cache_root / ".delete/content-uid";
-  const auto fill = options.node_cache_root / ".fill/content-uid.old-fill";
-  const auto published = options.node_cache_root / "artifacts/manual/containers/main";
-  for (const auto& directory : {detached, fill, published}) {
-    fs::create_directories(directory);
-    std::ofstream(directory / "image") << "keep";
-  }
-  CacheDaemonProcess daemon(options);
-  const int socket = Connect(options.socket_path);
-  ASSERT_GE(socket, 0);
-  FileDescriptor connection(socket);
-  const auto bytes = PaddedCommit(0);
-  ASSERT_TRUE(SendFrame(socket, bytes.size(), bytes));
-  const auto response = ReadResponse(socket);
-  ASSERT_TRUE(response.has_value());
-  EXPECT_EQ(response->failure().code(), Failure::TRANSACTION_NOT_FOUND);
-  connection = FileDescriptor(-1);
-  const auto status = daemon.Stop();
+  const auto status = restarted.Stop();
   ASSERT_TRUE(WIFEXITED(status));
   EXPECT_EQ(WEXITSTATUS(status), static_cast<int>(ExitCode::SUCCESS));
-  for (const auto& directory : {detached, fill, published})
-    EXPECT_TRUE(fs::exists(directory / "image"));
 }

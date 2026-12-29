@@ -14,10 +14,8 @@
 
 namespace snapshot::pagebroker {
 namespace {
-// For full copies, let the caller map cancellation and report a full disk
-// as INSUFFICIENT_STORAGE.
 [[noreturn]] void
-RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation, bool full_copy = false)
+RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation)
 {
   try {
     std::rethrow_exception(exception);
@@ -28,17 +26,12 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation, 
   catch (const S3ResponseError&) {
     throw TransferError(Failure::ARTIFACT_CORRUPT, "invalid checkpoint object size");
   }
-  catch (const CancellationError& error) {
-    if (full_copy)
-      throw;
-    throw TransferError(TransferFailureCode(error), error.what());
+  catch (const CancellationError&) {
+    throw;
   }
   catch (const S3Error& error) {
-    if (const auto reason = cancellation.Reason()) {
-      if (full_copy)
-        throw CancellationError(*reason);
-      throw TransferError(TransferFailureCode(CancellationError(*reason)), "S3 checkpoint operation cancelled");
-    }
+    if (const auto reason = cancellation.Reason())
+      throw CancellationError(*reason);
     std::string message = "S3 checkpoint operation failed";
     if (error.credentials_unresolved)
       message.append(": ").append(S3Error::kCredentialsUnresolvedMessage);
@@ -50,9 +43,8 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation, 
     throw TransferError(Failure::INVALID_REQUEST, "invalid checkpoint request or source");
   }
   catch (const std::system_error& error) {
-    // A full copy reserves each file before the download starts.
-    if (full_copy && error.code() == std::errc::no_space_on_device)
-      throw TransferError(Failure::INSUFFICIENT_STORAGE, "node cache copy does not fit on the disk");
+    if (error.code() == std::errc::no_space_on_device)
+      throw;
   }
   catch (const std::exception&) {
   }
@@ -172,19 +164,17 @@ ModelStreamerTransferEngine::type() const
 RestoreAccess
 ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Path& destination, Cancellation cancellation) const
 {
-  const bool full_copy = preparation.mode == TransferMode::FullCopy;
   try {
     cancellation.ThrowIfCancelled();
     if (!preparation.s3_connection)
       throw std::invalid_argument("S3 restore requires a prepared S3 store");
     const RunningRestore restore(*this, *preparation.s3_connection);
-    restore->Stage(preparation.inventory, destination, cancellation,
-        full_copy ? FileReservation::Always : FileReservation::FromSetting);
+    restore->Stage(preparation.inventory, destination, cancellation);
     cancellation.ThrowIfCancelled();
     return {destination, destination, filesystem_storage::OpenDirectory(destination)};
   }
   catch (...) {
-    RethrowS3TransferError(std::current_exception(), cancellation, full_copy);
+    RethrowS3TransferError(std::current_exception(), cancellation);
   }
 }
 
@@ -202,18 +192,18 @@ ModelStreamerTransferEngine::ValidateArtifact(const PublishedArtifact& artifact,
 
 PreparedRestore
 ModelStreamerTransferEngine::PrepareRestore(const StorageBackend& source, Cancellation cancellation,
-    const PublishedArtifact* artifact, bool metadata_only, TransferMode mode) const
+    const PublishedArtifact* artifact, InventoryScope scope, TransferMode mode) const
 {
   if (!artifact || source.has_filesystem())
     throw std::invalid_argument("S3 restore requires an artifact source");
   try {
     const auto backend = BackendFor(artifact->store_id(), StorageOf(source));
-    auto prepared = backend->PrepareRestore(*artifact, metadata_only, mode, cancellation);
+    auto prepared = backend->PrepareRestore(*artifact, scope, mode, cancellation);
     prepared.s3_connection = std::make_shared<const S3Connection>(backend->config().transfer.connection);
     return prepared;
   }
   catch (...) {
-    RethrowS3TransferError(std::current_exception(), cancellation, mode == TransferMode::FullCopy);
+    RethrowS3TransferError(std::current_exception(), cancellation);
   }
 }
 
