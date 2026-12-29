@@ -10,7 +10,6 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
-	"github.com/google/uuid"
 )
 
 // A check of the previous directory also expires when the selection changes.
@@ -119,7 +118,7 @@ func (c *Controller) deleteCopy(ctx context.Context, op *operation) outcome {
 	if shared := sharedSelection(live, op.row.ContentUID, directory); shared != nil {
 		return c.keepSharedDirectory(removeCtx, live, shared)
 	}
-	err = c.broker.Delete(removeCtx, uuid.NewString(), directory)
+	err = c.broker.Delete(removeCtx, directory)
 	if err != nil && !errors.Is(err, errCacheCopyInUse) {
 		err = cacheSafeFailure(err)
 	}
@@ -155,19 +154,18 @@ func sharedSelection(obj *snapshotv1alpha1.SnapshotNodeCache, contentUID, direct
 
 // Wait for any detached tree to disappear before releasing the old reservation.
 func (c *Controller) keepSharedDirectory(ctx context.Context, live *snapshotv1alpha1.SnapshotNodeCache, s *snapshotv1alpha1.NodeCacheSnapshot) outcome {
-	state, err := c.broker.Probe(ctx, s.ArtifactUID, "")
-	if err != nil || state == CopyAbsent {
-		return outcome{err: err}
-	}
-	if state != CopyPresent {
-		return outcome{err: errCacheUnavailable}
-	}
 	row := cacheRow(live, s.ContentUID)
 	if row != nil && row.State != snapshotv1alpha1.NodeCacheCopyPending {
-		// Preserve existing ownership and terminal failures.
+		// The other selection already has a status. Only check for pending deletion.
+		state, err := c.broker.Probe(ctx, s.ArtifactUID, "")
+		if err != nil {
+			return outcome{err: err}
+		}
+		if state != CopyAbsent && state != CopyPresent {
+			return outcome{err: errCacheUnavailable}
+		}
 		return outcome{}
 	}
-	// A probe alone does not validate the new owner's containers.
 	found := c.inspect(ctx, newDiscoveryInspection(s))
 	if found.State.unresolved() {
 		return outcome{err: errCacheUnavailable}

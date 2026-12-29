@@ -274,7 +274,7 @@ func TestNodeCacheDeleteLogsSafeReason(t *testing.T) {
 		}
 	}, funcr.Options{})
 	h.parent = log.IntoContext(context.Background(), logger)
-	h.broker.delete = func(context.Context, string, string) error {
+	h.broker.delete = func(context.Context, string) error {
 		return errors.New("https://secret.invalid?credential=do-not-publish")
 	}
 	h.start()

@@ -15,7 +15,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -196,7 +198,7 @@ func TestCacheImportedPublicationRecoveryUsesDurablePhysicalUID(t *testing.T) {
 		return err
 	}})
 	next.broker.basePath = h.broker.basePath
-	next.broker.delete = func(_ context.Context, _, uid string) error {
+	next.broker.delete = func(_ context.Context, uid string) error {
 		if uid != "physical-uid" {
 			return errors.New("refusing to delete another physical identity")
 		}
@@ -300,8 +302,26 @@ func TestCacheTransitionTimeSurvivesAliasAndHeartbeat(t *testing.T) {
 	assert.Empty(t, row.Reason)
 }
 
-func TestCacheImportsRejectInvalidIdentityAndPreserveFiles(t *testing.T) {
-	for _, kind := range []string{"missing publication", "duplicate publication", "container mismatch", "unsafe UID", "oversized UID", "wrong manifest"} {
+func TestCacheImportDefersManifestValidationToRestore(t *testing.T) {
+	obj, content := cacheFixture(false)
+	content.Spec.Source = nil
+	content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/physical-uid/containers/main"
+	obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	path := writeManagedCopy(t, h.broker.basePath, "physical-uid", "other-owner", "main")
+	h.start()
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Positive(t, ready.Status.Used.Value())
+	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+	assert.DirExists(t, path)
+	waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.Ready })
+	copy, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.broker.basePath, "content-uid", "physical-uid", "main", h.controller.RestoreAccess())
+	assert.Nil(t, copy)
+	assert.Equal(t, "the copy on this node belongs to another checkpoint", miss)
+}
+
+func TestCacheImportsRejectInvalidIdentity(t *testing.T) {
+	for _, kind := range []string{"missing publication", "duplicate publication", "container mismatch", "unsafe UID", "oversized UID"} {
 		t.Run(kind, func(t *testing.T) {
 			obj, content := cacheFixture(true)
 			content.Spec.Source = nil
@@ -320,24 +340,13 @@ func TestCacheImportsRejectInvalidIdentityAndPreserveFiles(t *testing.T) {
 				content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/" + strings.Repeat("a", 257) + "/containers/main"
 			}
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-			if kind == "wrong manifest" {
-				writeManagedCopy(t, h.broker.basePath, "physical-uid", "other-owner", "main")
-			}
 			h.start()
 			failed := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
 				r := cacheRow(o, "content-uid")
 				return r != nil && r.Attempts == 1
 			})
 			assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, cacheRow(failed, "content-uid").State)
-			expected := []string{"clean"}
-			if kind == "wrong manifest" {
-				expected = append(expected, "stage", "abort")
-			}
-			assert.Equal(t, expected, cacheOperations(h.broker))
-			if kind == "wrong manifest" {
-				_, err := os.Stat(filepath.Join(h.broker.basePath, "artifacts", "physical-uid"))
-				assert.NoError(t, err)
-			}
+			assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 		})
 	}
 }

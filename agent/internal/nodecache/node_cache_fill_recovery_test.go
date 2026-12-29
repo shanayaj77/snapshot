@@ -129,7 +129,7 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 		return errors.New("commit response lost")
 	}
 	var allowDelete atomic.Bool
-	h.broker.delete = func(context.Context, string, string) error {
+	h.broker.delete = func(context.Context, string) error {
 		if !allowDelete.Load() {
 			return errCacheCopyInUse
 		}
@@ -163,7 +163,7 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 	h.event("CopyRemoved")
 }
 
-func TestCacheUnknownPublicationChecksEveryExpectedContainer(t *testing.T) {
+func TestCacheLostCommitTrustsPublishedDirectory(t *testing.T) {
 	obj, content := cacheFixture(true)
 	content.Spec.Source.PodRef.Containers = []string{"main", "second"}
 	content.Status.Storage.Artifacts = append(content.Status.Storage.Artifacts, snapshotv1alpha1.PublishedContainerArtifact{ContainerName: "second", ArtifactHandle: "second-handle"})
@@ -186,14 +186,9 @@ func TestCacheUnknownPublicationChecksEveryExpectedContainer(t *testing.T) {
 	}
 	h.start()
 	h.call("abort")
-	failed := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
-		r := cacheRow(o, "content-uid")
-		return r != nil && r.LastFailureTime != nil
-	})
-	row := cacheRow(failed, "content-uid")
-	assert.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, row.State)
-	assert.Equal(t, int32(1), row.Attempts)
-	assert.Nil(t, row.Size)
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Positive(t, ready.Status.Used.Value())
+	assert.Zero(t, cacheRow(ready, "content-uid").Attempts)
 	assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, cacheOperations(h.broker))
 }
 
@@ -202,6 +197,7 @@ func TestCacheUnknownPublicationChecksEveryExpectedContainer(t *testing.T) {
 func addPublicationWitness(t *testing.T, h *cacheHarness) {
 	t.Helper()
 	_, content := cacheFixture(false)
+	content.Spec.Source.PodRef.Containers = nil
 	content.Name = "publication-witness"
 	content.UID = "publication-witness"
 	require.NoError(t, h.client.Create(context.Background(), content))
@@ -526,7 +522,7 @@ func TestCacheWithdrawalDuringUncertainCommit(t *testing.T) {
 						return CopyStatus{}, errCacheUnavailable
 					}
 					if tc.published {
-						return CopyStatus{State: CopyPresent, Size: 17, Containers: []string{"main"}}, nil
+						return CopyStatus{State: CopyPresent, Size: 17}, nil
 					}
 					return CopyStatus{State: CopyAbsent}, nil
 				}
@@ -581,13 +577,13 @@ func TestCacheWithdrawalDuringUncertainCommit(t *testing.T) {
 }
 
 func TestNodeCacheRecoveryOverLimitAndUnsafeTrees(t *testing.T) {
-	for _, kind := range []string{"complete", "wrong UID", "symlink"} {
+	for _, kind := range []string{"complete", "mismatched manifest", "symlink"} {
 		t.Run(kind, func(t *testing.T) {
 			obj, content := cacheFixture(false)
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 			h.controller.maxSize = resource.MustParse("1")
 			uid := "content-uid"
-			if kind == "wrong UID" {
+			if kind == "mismatched manifest" {
 				uid = "different"
 			}
 			path := writeManagedCopy(t, h.broker.basePath, "content-uid", uid, "main")
@@ -597,7 +593,8 @@ func TestNodeCacheRecoveryOverLimitAndUnsafeTrees(t *testing.T) {
 			}
 			h.start()
 			h.call("clean")
-			if kind == "complete" {
+			// Restore validates the manifest after recovery.
+			if kind != "symlink" {
 				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 				assert.Greater(t, ready.Status.Used.Value(), int64(1))
 				assert.Equal(t, "content-uid", cacheRow(ready, "content-uid").ArtifactUID)
@@ -730,7 +727,7 @@ func TestNodeCachePublicationAfterWithdrawalRetainsOwnership(t *testing.T) {
 	removed := make(chan struct{})
 	var finish sync.Once
 	defer finish.Do(func() { close(removed) })
-	h.broker.delete = func(ctx context.Context, _, _ string) error {
+	h.broker.delete = func(ctx context.Context, _ string) error {
 		select {
 		case <-removed:
 			return nil

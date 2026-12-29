@@ -64,7 +64,7 @@ func TestCacheFullTableDefersAdoptionUntilRemoval(t *testing.T) {
 		for _, uid := range []string{"content-uid", "other"} {
 			writeManagedCopy(t, h.broker.basePath, uid, uid, "main")
 		}
-		h.broker.delete = func(context.Context, string, string) error { return nil }
+		h.broker.delete = func(context.Context, string) error { return nil }
 		h.start()
 		h.call("clean")
 		synctest.Wait()

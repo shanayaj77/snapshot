@@ -40,7 +40,7 @@ func TestCacheUncertainDeleteBeforeRenameAllowsReplacementAdoption(t *testing.T)
 	}})
 	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	var deletes atomic.Int32
-	h.broker.delete = func(context.Context, string, string) error {
+	h.broker.delete = func(context.Context, string) error {
 		if deletes.Add(1) == 1 {
 			return errors.New("delete outcome unknown")
 		}
@@ -147,7 +147,7 @@ func TestCacheRemovalChecksSelectedDirectoryWithoutReadyRow(t *testing.T) {
 					}
 					obj.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{other}
 					h := newCacheHarness(t, obj, otherContent, interceptor.Funcs{})
-					h.broker.delete = func(context.Context, string, string) error { return nil }
+					h.broker.delete = func(context.Context, string) error { return nil }
 					h.start()
 					if !shared {
 						assert.Equal(t, directoryUID, h.call("delete").uid)
@@ -174,7 +174,7 @@ func TestCacheRemovalRetryKeepsNewSharedOwner(t *testing.T) {
 			obj.Status.Snapshots[0].ArtifactUID = "directory-uid"
 			h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
 			writeManagedCopy(t, h.broker.basePath, "directory-uid", "directory-uid", "main")
-			h.broker.delete = func(context.Context, string, string) error { return failure }
+			h.broker.delete = func(context.Context, string) error { return failure }
 			h.start()
 			h.call("delete")
 			other := snapshotv1alpha1.NodeCacheSnapshot{ContentUID: "other-uid", ArtifactUID: "directory-uid", ContentName: "other", Namespace: "work", Name: "other", Policies: []string{"policy"}}
@@ -221,7 +221,7 @@ func TestCacheRemovalSharedRetryWaitsForDetachedCleanup(t *testing.T) {
 		detached := filepath.Join(h.broker.basePath, ".delete", "directory-uid")
 		created := make(chan struct{})
 		var once sync.Once
-		h.broker.delete = func(context.Context, string, string) error {
+		h.broker.delete = func(context.Context, string) error {
 			if err := os.MkdirAll(detached, 0o700); err != nil {
 				return err
 			}
@@ -292,7 +292,7 @@ func TestCacheSharedTransferDoesNotReleaseSpaceBeforeVerification(t *testing.T) 
 			if !available.Load() {
 				return CopyStatus{}, errCacheUnavailable
 			}
-			return CopyStatus{State: CopyPresent, Size: 10, Containers: []string{"main"}}, nil
+			return CopyStatus{State: CopyPresent, Size: 10}, nil
 		}
 		h.start()
 		h.call("clean")

@@ -40,7 +40,7 @@ func TestCacheRemovalRecoversWithdrawnPendingPublication(t *testing.T) {
 	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	sentinel := testutil.WriteNodeCacheCopy(t, h.broker.basePath, "manual", "manual", "main")
 	excluded := make(chan string, 1)
-	h.broker.delete = func(context.Context, string, string) error {
+	h.broker.delete = func(context.Context, string) error {
 		_, miss := localcopy.ForRestore(logr.Discard(), "pod-key", h.broker.basePath, "content-uid", "content-uid", "main", h.controller.RestoreAccess())
 		excluded <- miss
 		return os.RemoveAll(root)
@@ -77,7 +77,7 @@ func TestCachePendingRemovalKeepsProofAcrossRetriesAndReselection(t *testing.T) 
 			root, err := artifact.ResolveContentRoot(h.broker.basePath, "content-uid")
 			require.NoError(t, err)
 			var calls atomic.Int32
-			h.broker.delete = func(context.Context, string, string) error {
+			h.broker.delete = func(context.Context, string) error {
 				if calls.Add(1) == 1 {
 					if fault == "busy" {
 						return errCacheCopyInUse
@@ -112,7 +112,7 @@ func TestCachePendingRemovalKeepsProofAcrossRetriesAndReselection(t *testing.T) 
 }
 
 func TestCachePendingRemovalRejectsUnsafeOrUnrelatedTrees(t *testing.T) {
-	for _, kind := range []string{"manual", "empty", "no manifest", "wrong UID", "unexpected root file", "payload symlink", "container symlink", "dangling root"} {
+	for _, kind := range []string{"manual", "empty", "unexpected root file", "payload symlink", "container symlink", "dangling root"} {
 		t.Run(kind, func(t *testing.T) {
 			obj, _ := cacheFixture(false)
 			row := cachePending(obj.Spec.Snapshots[0], nil)
@@ -132,11 +132,7 @@ func TestCachePendingRemovalRejectsUnsafeOrUnrelatedTrees(t *testing.T) {
 				}
 				return cl.Get(ctx, key, result, opts...)
 			}})
-			uid := "content-uid"
-			if kind == "wrong UID" {
-				uid = "different"
-			}
-			path := writeManagedCopy(t, h.broker.basePath, "content-uid", uid, "main")
+			path := writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 			root, err := artifact.ResolveContentRoot(h.broker.basePath, "content-uid")
 			require.NoError(t, err)
 			switch kind {
@@ -144,8 +140,6 @@ func TestCachePendingRemovalRejectsUnsafeOrUnrelatedTrees(t *testing.T) {
 				require.NoError(t, os.Remove(filepath.Join(root, ".snapshot-managed")))
 			case "empty":
 				require.NoError(t, os.RemoveAll(filepath.Join(root, "containers")))
-			case "no manifest":
-				require.NoError(t, os.Remove(filepath.Join(path, "manifest.yaml")))
 			case "unexpected root file":
 				require.NoError(t, os.WriteFile(filepath.Join(root, "unrelated"), nil, 0o600))
 			case "payload symlink":
@@ -158,7 +152,7 @@ func TestCachePendingRemovalRejectsUnsafeOrUnrelatedTrees(t *testing.T) {
 				require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "absent"), root))
 			}
 			sibling := testutil.WriteNodeCacheCopy(t, h.broker.basePath, "manual", "manual", "main")
-			h.broker.delete = func(_ context.Context, _, uid string) error {
+			h.broker.delete = func(_ context.Context, uid string) error {
 				if uid != "other" {
 					return errors.New("unsafe target must survive")
 				}
@@ -204,7 +198,7 @@ func TestCacheUncertainCommitDoesNotBlockOtherRemoval(t *testing.T) {
 		uncertain.Store(true)
 		return errors.New("Commit reply lost")
 	}
-	h.broker.delete = func(context.Context, string, string) error { return nil }
+	h.broker.delete = func(context.Context, string) error { return nil }
 	h.start()
 	h.call("abort")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = o.Spec.Snapshots[:1] })
@@ -244,7 +238,7 @@ func TestCacheReadyRemovalRestartsWhileReaderStaysBusy(t *testing.T) {
 	refused := make(chan struct{}, 1)
 	var busy atomic.Bool
 	busy.Store(true)
-	restarted.broker.delete = func(context.Context, string, string) error {
+	restarted.broker.delete = func(context.Context, string) error {
 		if busy.Load() {
 			select {
 			case refused <- struct{}{}:
@@ -284,7 +278,7 @@ func TestCachePendingRemovalSecondRestartRetainsLostIdentityEvidence(t *testing.
 	h := newCacheHarness(t, obj, nil, interceptor.Funcs{})
 	path := writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	removedManifest := make(chan struct{})
-	h.broker.delete = func(context.Context, string, string) error {
+	h.broker.delete = func(context.Context, string) error {
 		if err := os.Remove(filepath.Join(path, "manifest.yaml")); err != nil {
 			return err
 		}
@@ -341,7 +335,7 @@ func TestCacheWithdrawnPendingHoldSurvivesReaderBusyRestart(t *testing.T) {
 				active = restartCacheHarness(t, h)
 				busy := make(chan struct{}, 1)
 				var allow atomic.Bool
-				active.broker.delete = func(context.Context, string, string) error {
+				active.broker.delete = func(context.Context, string) error {
 					if !allow.Load() {
 						select {
 						case busy <- struct{}{}:
@@ -414,7 +408,7 @@ func TestCacheUnreadablePublicationCompletesRemoval(t *testing.T) {
 				require.NoError(t, err)
 				busy := make(chan struct{}, 1)
 				var allow atomic.Bool
-				h.broker.delete = func(_ context.Context, _, uid string) error {
+				h.broker.delete = func(_ context.Context, uid string) error {
 					if uid != "content-uid" {
 						return fmt.Errorf("unexpected removal UID %s", uid)
 					}
@@ -498,7 +492,7 @@ func TestCacheRemovalSecondRestartResumesDetachedCopy(t *testing.T) {
 			require.NoError(t, err)
 			detached := filepath.Join(h.broker.basePath, ".delete", "content-uid")
 			failed := make(chan struct{})
-			h.broker.delete = func(context.Context, string, string) error {
+			h.broker.delete = func(context.Context, string) error {
 				if err := os.MkdirAll(filepath.Dir(detached), 0o700); err != nil {
 					return err
 				}
@@ -526,7 +520,7 @@ func TestCacheRemovalSecondRestartResumesDetachedCopy(t *testing.T) {
 			}
 			require.NoDirExists(t, published)
 			var deleted atomic.Int32
-			restarted.broker.delete = func(context.Context, string, string) error {
+			restarted.broker.delete = func(context.Context, string) error {
 				deleted.Add(1)
 				return os.RemoveAll(detached)
 			}
@@ -602,7 +596,7 @@ func TestCacheDetachedRemovalObjectReplacementPreservesNewCopy(t *testing.T) {
 		require.NoError(t, err)
 		detached := filepath.Join(h.broker.basePath, ".delete", "content-uid")
 		var deletes atomic.Int32
-		h.broker.delete = func(context.Context, string, string) error {
+		h.broker.delete = func(context.Context, string) error {
 			if deletes.Add(1) == 1 {
 				if err := os.MkdirAll(filepath.Dir(detached), 0o700); err != nil {
 					return err
@@ -759,7 +753,7 @@ func TestCachePendingRemovalRowsUseSeparateStatusPasses(t *testing.T) {
 				return cl.SubResource(sub).Patch(ctx, result, p, opts...)
 			},
 		})
-		h.broker.delete = func(ctx context.Context, _, _ string) error { <-ctx.Done(); return ctx.Err() }
+		h.broker.delete = func(ctx context.Context, _ string) error { <-ctx.Done(); return ctx.Err() }
 		h.start()
 		h.call("delete")
 		synctest.Wait()
@@ -802,7 +796,7 @@ func TestCacheSlowProbesYieldToRemoval(t *testing.T) {
 			}
 			return CopyUnknown, context.DeadlineExceeded
 		}
-		h.broker.delete = func(context.Context, string, string) error {
+		h.broker.delete = func(context.Context, string) error {
 			atDelete.CompareAndSwap(0, probes.Load())
 			return errCacheCopyInUse
 		}

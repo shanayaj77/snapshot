@@ -12,7 +12,6 @@ import (
 	"time"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
-	"github.com/google/uuid"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -32,13 +31,13 @@ type Broker interface {
 	// StoreReady reports that the snapshot stores are known.
 	StoreReady() bool
 	// Clean cancels and removes the fills of an earlier run.
-	Clean(context.Context, string) error
-	// Inspect checks one directory and validates the managed manifests.
+	Clean(context.Context) error
+	// Inspect reports ownership and size for one directory.
 	Inspect(context.Context, string) (CopyStatus, error)
 	// Probe checks the presence of a directory or a named container.
 	Probe(context.Context, string, string) (CopyState, error)
 	// Delete removes a published copy. It fails while a restore reads it.
-	Delete(context.Context, string, string) error
+	Delete(context.Context, string) error
 	// Stage downloads a copy to a private directory and returns its size.
 	Stage(context.Context, FillRequest) (uint64, error)
 	// Commit publishes a staged copy in one step.
@@ -162,7 +161,7 @@ func (c *Controller) runOperation(ctx context.Context, op *operation) outcome {
 	case opClean:
 		cleanCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
 		defer cancel()
-		return outcome{err: c.broker.Clean(cleanCtx, uuid.NewString())}
+		return outcome{err: c.broker.Clean(cleanCtx)}
 	case opInspect:
 		findings := make([]finding, 0, len(op.targets))
 		for _, target := range op.targets {

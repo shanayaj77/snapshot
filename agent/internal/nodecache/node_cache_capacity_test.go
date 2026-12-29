@@ -197,7 +197,7 @@ func TestCacheRetryAtCapacityChecksSharedDirectory(t *testing.T) {
 						if len(h.broker.inspected()) == 1 {
 							return CopyStatus{}, errCacheUnavailable
 						}
-						return CopyStatus{State: CopyPresent, Size: 20, Containers: []string{"main"}}, nil
+						return CopyStatus{State: CopyPresent, Size: 20}, nil
 					}
 				}
 				h.start()

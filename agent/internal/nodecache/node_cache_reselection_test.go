@@ -80,7 +80,7 @@ func TestCacheRemovalConfirmationSurvivesLostReplyRestartAndReselection(t *testi
 	}})
 	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 	observed := make(chan *snapshotv1alpha1.SnapshotNodeCache, 1)
-	h.broker.delete = func(ctx context.Context, _, _ string) error {
+	h.broker.delete = func(ctx context.Context, _ string) error {
 		live := &snapshotv1alpha1.SnapshotNodeCache{}
 		if err := h.client.Get(ctx, client.ObjectKey{Name: obj.Name}, live); err != nil {
 			return err
@@ -118,7 +118,7 @@ func TestCacheRemovalConfirmationSurvivesLostReplyRestartAndReselection(t *testi
 	gate, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	defer once.Do(func() { close(release) })
-	restarted.broker.delete = func(ctx context.Context, _, _ string) error {
+	restarted.broker.delete = func(ctx context.Context, _ string) error {
 		close(gate)
 		select {
 		case <-release:
