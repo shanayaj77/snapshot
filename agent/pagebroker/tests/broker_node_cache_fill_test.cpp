@@ -738,22 +738,48 @@ TEST_F(BrokerNodeCacheFillTest, LegacyCheckpointDescriptorSurvivesMetadataCleanu
   EXPECT_EQ(Contents(published_ / "containers/main/pages.img"), "legacy pages");
 }
 
-TEST_F(BrokerNodeCacheFillTest, BoundHandleCanNameADifferentUIDFromTheLocalCopy)
+TEST_F(BrokerNodeCacheFillTest, ImportsOfOnePublicationHaveIndependentReadersAndRemoval)
 {
-  auto artifact = Publish("main");
-  const Path store(artifact.storage().filesystem().directory());
-  const Path relocated = store / "artifacts/source-uid/containers/main";
-  fs::create_directories(relocated.parent_path());
-  fs::rename(store / artifact.artifact_handle(), relocated);
-  artifact.set_artifact_handle("artifacts/source-uid/containers/main");
-  auto fill = Fill({{"main", artifact}});
-  const auto staged = broker_.HandleRequest(fill);
-  ASSERT_TRUE(staged.has_node_cache_fill_staged()) << staged.DebugString();
-  fill.mutable_commit();
-  ASSERT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
-  EXPECT_TRUE(fs::is_regular_file(published_ / "containers/main/manifest.yaml"));
-  EXPECT_EQ(Contents(published_ / "containers/main/pages.img"), "main");
-  EXPECT_TRUE(fs::is_regular_file(relocated / "pages.img"));
+  const auto artifact = Publish("main");
+  const Path source = filesystem_storage::ArtifactDirectory(artifact).filesystem().directory();
+  const std::string manifest = "artifact:\n  contentUID: content-uid\n  containerName: main\n";
+  std::ofstream(source / "manifest.yaml") << manifest;
+  for (const std::string uid : {"import-b", "import-c"}) {
+    auto fill = Fill({{"main", artifact}});
+    fill.set_transaction_id("fill-" + uid);
+    fill.mutable_fill_node_cache()->set_artifact_uid(uid);
+    const auto staged = broker_.HandleRequest(fill);
+    ASSERT_TRUE(staged.has_node_cache_fill_staged()) << staged.DebugString();
+    fill.mutable_commit();
+    ASSERT_TRUE(broker_.HandleRequest(fill).has_commit_complete());
+    auto inspect = RequestFor("inspect-" + uid);
+    inspect.clear_transaction_id();
+    inspect.mutable_inspect_node_cache_copy()->set_artifact_uid(uid);
+    const auto result = broker_.HandleRequest(inspect);
+    ASSERT_EQ(result.inspect_node_cache_copy_complete().state(), v1::MANAGED) << result.DebugString();
+    const auto directory = cache_ / "artifacts" / uid / "containers/main";
+    EXPECT_EQ(Contents(directory / "manifest.yaml"), manifest);
+    EXPECT_EQ(Contents(directory / "pages.img"), "main");
+  }
+
+  auto reader = RequestFor("reader");
+  auto* restore = reader.mutable_direct_restore();
+  test::Configure(restore->mutable_source(), restore->mutable_io_engine(), cache_ / "artifacts/import-b/containers/main");
+  ASSERT_TRUE(broker_.HandleRequest(reader).has_direct_restore_ready());
+  auto remove = RequestFor("delete");
+  remove.clear_transaction_id();
+  remove.mutable_delete_node_cache_copy()->set_artifact_uid("import-b");
+  EXPECT_EQ(broker_.HandleRequest(remove).failure().code(), Failure::NODE_CACHE_COPY_IN_USE);
+  remove.mutable_delete_node_cache_copy()->set_artifact_uid("import-c");
+  ASSERT_TRUE(broker_.HandleRequest(remove).has_delete_node_cache_copy_complete());
+  EXPECT_FALSE(fs::exists(cache_ / "artifacts/import-c"));
+  EXPECT_EQ(Contents(cache_ / "artifacts/import-b/containers/main/pages.img"), "main");
+  reader.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(reader).has_commit_complete());
+  remove.mutable_delete_node_cache_copy()->set_artifact_uid("import-b");
+  EXPECT_TRUE(broker_.HandleRequest(remove).has_delete_node_cache_copy_complete());
+  EXPECT_EQ(Contents(source / "manifest.yaml"), manifest);
+  EXPECT_EQ(Contents(source / "pages.img"), "main");
 }
 
 TEST_F(BrokerNodeCacheFillTest, S3FillAndRestoreShareSlotsInBothStartupModes)
