@@ -6,6 +6,7 @@ package nodecache
 import (
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
@@ -17,6 +18,8 @@ const (
 	actionSnapshotDeselected
 	actionFillFinished
 	actionCopiesChecked
+	actionRemovalFinished
+	actionCopyMissing
 
 	// Work to consider after applying status changes.
 	actionCleanupDue
@@ -25,9 +28,10 @@ const (
 
 // A completion action carries the worker result until the controller applies it.
 type action struct {
-	kind   actionKind
-	uid    string
-	result *outcome
+	kind    actionKind
+	uid     string
+	result  *outcome
+	missing localcopy.Decision
 }
 
 type plannedWork struct {
@@ -35,8 +39,8 @@ type plannedWork struct {
 	waitForStore bool
 }
 
-// Deselections free rows and completed inspections claim them. Handle both
-// before deciding which selected copies still need inspection.
+// Apply results and changes in ownership before choosing work that needs
+// a free row, disk space, or access to the same directory.
 func (c *Controller) evaluate(obj *snapshotv1alpha1.SnapshotNodeCache) []action {
 	// Retain completions until PageBroker confirms all transfers stopped.
 	if !c.cleaned {
@@ -56,8 +60,8 @@ func (c *Controller) evaluate(obj *snapshotv1alpha1.SnapshotNodeCache) []action 
 		}
 	}
 	actions = append(actions, c.finished...)
-	if c.local != nil || c.fill != nil {
-		return actions
+	for _, observed := range c.view.drainMissing() {
+		actions = append(actions, action{kind: actionCopyMissing, missing: observed})
 	}
 	return append(actions, action{kind: actionPlanCopies})
 }
@@ -70,6 +74,10 @@ func (c *Controller) handleAction(next *snapshotv1alpha1.SnapshotNodeCache, work
 		c.onSnapshotDeselected(next, a.uid)
 	case actionFillFinished:
 		c.onFillFinished(next, a.result)
+	case actionRemovalFinished:
+		c.onRemovalFinished(next, a.result)
+	case actionCopyMissing:
+		c.onCopyMissing(next, a.missing)
 	case actionCopiesChecked:
 		c.onCopiesChecked(next, a.result, now)
 	case actionCleanupDue:
@@ -81,21 +89,37 @@ func (c *Controller) handleAction(next *snapshotv1alpha1.SnapshotNodeCache, work
 
 // Use one grant and space calculation for the whole inspection batch.
 func (c *Controller) planCopies(next *snapshotv1alpha1.SnapshotNodeCache, work *plannedWork) {
-	if checks := c.pendingChecks(next); len(checks) > 0 {
+	grant, free := c.fillCandidate(next)
+	if checks := c.nextInspections(next, grant, free); len(checks) > 0 {
 		work.local = &operation{kind: opInspect, targets: checks}
 		return
 	}
 
-	grant, free := c.fillCandidate(next)
-	if checks := c.discoveryChecks(next, grant, free); len(checks) > 0 {
-		work.local = &operation{kind: opInspect, targets: checks}
-		return
+	// Only an unrelated removal can run alongside a new fill.
+	if c.local == nil {
+		if removal := c.nextRemoval(next); removal != nil {
+			work.local = &operation{kind: opRemove, row: *removal}
+		}
 	}
 	if grant != nil && !needsPendingDiscovery(next, grant, free) {
 		if !c.broker.StoreReady() {
 			work.waitForStore = true
 			return
 		}
-		work.fill = c.onFillGranted(next, grant, free)
+		if c.local == nil || (c.local.kind == opRemove && c.local.row.ContentUID != grant.ContentUID) {
+			work.fill = c.onFillGranted(next, grant, free)
+		}
 	}
+}
+
+func (c *Controller) nextInspections(next *snapshotv1alpha1.SnapshotNodeCache, grant *snapshotv1alpha1.NodeCacheSnapshot,
+	free uint64,
+) []inspection {
+	if c.local != nil || c.fill != nil {
+		return nil
+	}
+	if checks := c.pendingChecks(next); len(checks) > 0 {
+		return checks
+	}
+	return c.discoveryChecks(next, grant, free)
 }

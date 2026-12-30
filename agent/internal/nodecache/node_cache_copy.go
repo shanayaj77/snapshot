@@ -137,16 +137,30 @@ func cacheContentIdentity(content *snapshotv1alpha1.PodSnapshotContent) (string,
 	return uid, importedContainer, nil
 }
 
-// Recover interrupted attempts before discovering other selected copies.
+// Resolve interrupted fills and withdrawn copies before discovery.
 func (c *Controller) pendingChecks(next *snapshotv1alpha1.SnapshotNodeCache) []inspection {
+	var targets []inspection
 	for i := range next.Status.Snapshots {
 		row := &next.Status.Snapshots[i]
-		if row.State == snapshotv1alpha1.NodeCacheCopyFilling && !c.deferredInspection(row.ContentUID, resolveFill) {
-			return []inspection{{purpose: resolveFill, uid: row.ContentUID, from: row.State, commitFailure: c.commitFailure,
-				artifactUID: cacheRowArtifactUID(row), snapshot: cacheSelection(next, row.ContentUID).DeepCopy()}}
+		selected := cacheSelection(next, row.ContentUID)
+		target := inspection{uid: row.ContentUID, from: row.State, artifactUID: cacheRowArtifactUID(row)}
+		switch {
+		case row.State == snapshotv1alpha1.NodeCacheCopyFilling:
+			target.purpose = resolveFill
+			target.commitFailure = c.commitFailure
+		case selected == nil && needsWithdrawalCheck(row):
+			target.purpose = recoverWithdrawnCopy
+			target.withdrawnRow = row.DeepCopy()
+		default:
+			continue
 		}
+		if c.deferredInspection(target.uid, target.purpose) {
+			continue
+		}
+		target.snapshot = selected.DeepCopy()
+		targets = append(targets, target)
 	}
-	return nil
+	return targets
 }
 
 // A Pending grant can use a local copy at capacity without a download.
@@ -164,7 +178,9 @@ func (c *Controller) discoveryChecks(next *snapshotv1alpha1.SnapshotNodeCache, g
 ) []inspection {
 	var checks []inspection
 	if needsPendingDiscovery(next, grant, free) && !c.deferredInspection(grant.ContentUID, discoverCopy) {
-		checks = append(checks, inspection{purpose: discoverCopy, uid: grant.ContentUID, from: snapshotv1alpha1.NodeCacheCopyPending, snapshot: grant.DeepCopy()})
+		target := newDiscoveryInspection(grant)
+		target.from = snapshotv1alpha1.NodeCacheCopyPending
+		checks = append(checks, target)
 	}
 	if len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
 		return checks
@@ -175,9 +191,13 @@ func (c *Controller) discoveryChecks(next *snapshotv1alpha1.SnapshotNodeCache, g
 			continue
 		}
 
-		checks = append(checks, inspection{purpose: discoverCopy, uid: s.ContentUID, snapshot: s.DeepCopy()})
+		checks = append(checks, newDiscoveryInspection(s))
 	}
 	return checks
+}
+
+func newDiscoveryInspection(s *snapshotv1alpha1.NodeCacheSnapshot) inspection {
+	return inspection{purpose: discoverCopy, uid: s.ContentUID, snapshot: s.DeepCopy()}
 }
 
 // Report existing copies first so they get any remaining status rows.
@@ -203,6 +223,9 @@ func (target inspection) matches(row *snapshotv1alpha1.NodeCacheSnapshotStatus, 
 	if state != target.from {
 		return false
 	}
+	if target.purpose == recoverWithdrawnCopy {
+		return selected == nil && cacheRowsEqual(row, target.withdrawnRow)
+	}
 	if target.snapshot == nil || selected == nil {
 		// An interrupted fill can publish even after its selection is gone.
 		return target.purpose == resolveFill
@@ -218,6 +241,8 @@ func (c *Controller) onCopyChecked(next *snapshotv1alpha1.SnapshotNodeCache, tar
 	switch target.purpose {
 	case resolveFill:
 		target.recoverFill(next, row, selected, found, now)
+	case recoverWithdrawnCopy:
+		recoverWithdrawnDirectory(next, row, found)
 	case discoverCopy:
 		c.recordDiscoveredCopy(next, row, selected, found)
 	}
@@ -247,4 +272,24 @@ func (c *Controller) recordDiscoveredCopy(next *snapshotv1alpha1.SnapshotNodeCac
 	pending := cachePending(*selected, nil)
 	pending.ArtifactUID = selected.ArtifactUID
 	setRow(next, *pending)
+}
+
+// Only a managed copy can enter Removing.
+func recoverWithdrawnDirectory(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv1alpha1.NodeCacheSnapshotStatus, found finding) {
+	switch found.State {
+	case CopyPresent:
+		removing := readyRow(*row, row.ArtifactUID, found.Size)
+		removing.State = snapshotv1alpha1.NodeCacheCopyRemoving
+		*row = removing
+	case CopyAbsent, CopyBlocked:
+		dropRow(next, row.ContentUID)
+	}
+}
+
+func markCopyMissing(row *snapshotv1alpha1.NodeCacheSnapshotStatus) {
+	row.State = snapshotv1alpha1.NodeCacheCopyFailed
+	row.Reason = snapshotv1alpha1.NodeCacheCopyMissing
+	row.ArtifactUID = cacheRowArtifactUID(row)
+	row.Size = nil
+	row.Message = "a restore found no local copy"
 }

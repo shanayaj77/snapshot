@@ -128,6 +128,18 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 		}
 		return errors.New("commit response lost")
 	}
+	var allowDelete atomic.Bool
+	busyReader := make(chan struct{}, 1)
+	h.broker.delete = func(context.Context, string) error {
+		if !allowDelete.Load() {
+			select {
+			case busyReader <- struct{}{}:
+			default:
+			}
+			return errCacheCopyInUse
+		}
+		return nil
+	}
 	h.start()
 	select {
 	case <-entered:
@@ -137,10 +149,28 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 	require.NoError(t, h.client.Delete(context.Background(), content))
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { withdrawCacheGrant(o); o.Spec.Snapshots = nil })
 	once.Do(func() { close(release) })
-	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	h.event(eventCopyReady)
+	h.call("delete")
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
 	assert.Positive(t, ready.Status.Used.Value())
-	assert.Equal(t, int32(1), contentReads.Load(), "only the admitted fill reads the content")
-	assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, cacheOperations(h.broker))
+	assert.Equal(t, int32(1), contentReads.Load())
+	var operations []string
+	for _, call := range h.broker.recorded() {
+		if call.operation != "delete" {
+			operations = append(operations, call.operation)
+		}
+	}
+	assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, operations)
+	h.restoreMiss("the copy on this node is being removed")
+	select {
+	case <-busyReader:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Delete did not observe the busy reader")
+	}
+	allowDelete.Store(true)
+	h.retryCall("delete")
+	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
+	h.event("CopyRemoved")
 }
 
 func TestCacheLostCommitTrustsPublishedDirectory(t *testing.T) {
@@ -186,9 +216,9 @@ func TestCacheLostCommitTrustsPublishedDirectory(t *testing.T) {
 func addPublicationWitness(t *testing.T, h *cacheHarness) {
 	t.Helper()
 	_, content := cacheFixture(false)
-	content.Spec.Source.PodRef.Containers = nil
 	content.Name = "publication-witness"
-	content.UID = "publication-witness"
+	// Witness the content read without counting this directory as Ready.
+	content.UID = "different-publication-witness"
 	require.NoError(t, h.client.Create(context.Background(), content))
 	writeManagedCopy(t, h.broker.basePath, "publication-witness", "publication-witness", "witness")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
@@ -283,10 +313,16 @@ func TestCacheUnreadablePublicationRetainsOwnership(t *testing.T) {
 				restore()
 				h.tick(time.Minute)
 				h.event(eventCopyReady)
-				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
 				assert.Positive(t, ready.Status.Used.Value())
 				assert.Zero(t, cacheRow(ready, "content-uid").Attempts)
-				assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, cacheOperations(h.broker))
+				var fillOperations []string
+				for _, call := range h.broker.recorded() {
+					if call.operation != "delete" {
+						fillOperations = append(fillOperations, call.operation)
+					}
+				}
+				assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, fillOperations)
 			})
 		}
 	}
@@ -781,13 +817,30 @@ func TestNodeCachePublicationAfterWithdrawalRetainsOwnership(t *testing.T) {
 	var once sync.Once
 	defer once.Do(func() { close(release) })
 	h.broker.commit = func(context.Context, string) error { <-release; return nil }
+	removed := make(chan struct{})
+	var finish sync.Once
+	defer finish.Do(func() { close(removed) })
+	h.broker.delete = func(ctx context.Context, _ string) error {
+		select {
+		case <-removed:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	h.start()
 	h.call("commit")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { withdrawCacheGrant(o); o.Spec.Snapshots = nil })
 	once.Do(func() { close(release) })
-	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	assert.Equal(t, "content-uid", h.call("delete").uid)
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
 	assert.Empty(t, ready.Spec.Snapshots)
 	assert.Equal(t, int64(10), ready.Status.Used.Value())
+	finish.Do(func() { close(removed) })
+	cleaned := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+		return len(o.Status.Snapshots) == 0
+	})
+	assert.True(t, cleaned.Status.Used.IsZero())
 }
 
 func TestNodeCacheConflictRecoversPublicationAndEmitsReady(t *testing.T) {

@@ -32,6 +32,8 @@ type Broker interface {
 	Clean(context.Context) error
 	// Inspect reports ownership and size for one directory.
 	Inspect(context.Context, string) (CopyStatus, error)
+	// Delete removes a published copy. It fails while a restore reads it.
+	Delete(context.Context, string) error
 	// Stage downloads a copy to a private directory and returns its size.
 	Stage(context.Context, FillRequest) (uint64, error)
 	// Commit publishes a staged copy in one step.
@@ -47,6 +49,7 @@ const (
 	opClean opKind = iota
 	opInspect
 	opFill
+	opRemove
 )
 
 // operation is the one piece of disk or PageBroker work that runs now.
@@ -66,6 +69,9 @@ type operation struct {
 	transactionID      string
 	free               uint64
 	destinationChecked bool
+
+	// Removal uses the confirmed Removing row.
+	row snapshotv1alpha1.NodeCacheSnapshotStatus
 }
 
 type inspectionPurpose int
@@ -73,11 +79,13 @@ type inspectionPurpose int
 const (
 	discoverCopy inspectionPurpose = iota
 	resolveFill
+	recoverWithdrawnCopy
 )
 
 // inspection names one copy to look at.
 type inspection struct {
 	commitFailure *commitFailure
+	withdrawnRow  *snapshotv1alpha1.NodeCacheSnapshotStatus
 	uid           string
 	purpose       inspectionPurpose
 	// snapshot is set while the copy is selected. Its content names the
@@ -102,14 +110,13 @@ const (
 // outcome is what an operation reports to Run.
 type outcome struct {
 	op *operation
-	// err is the failure of a cleanup or a fill.
+	// err is the failure of a cleanup, a removal or a fill.
 	err error
 	// findings matches the prefix of targets reached before a timeout or cancellation.
 	findings []finding
 
-	// Fill.
-	fill fillOutcome
 	size uint64
+	fill fillOutcome
 	// Cleanup must confirm that a previous transfer has stopped before the next fill.
 	abortFailed bool
 	// at is when the operation ended.
@@ -156,8 +163,10 @@ func (c *Controller) runOperation(ctx context.Context, op *operation) outcome {
 			}
 		}
 		return outcome{findings: findings}
-	default:
+	case opFill:
 		return c.runFill(ctx, op)
+	default:
+		return c.deleteCopy(ctx, op)
 	}
 }
 
@@ -194,6 +203,11 @@ func (c *Controller) onOperationCompleted(ctx context.Context, result outcome) {
 			return
 		}
 		c.finished = append(c.finished, action{kind: actionFillFinished, result: &result})
+	case opRemove:
+		c.recordLocalResult(ctx, opRemove, op.row.ContentUID, result.err, result.at, nil)
+		if result.err == nil {
+			c.finished = append(c.finished, action{kind: actionRemovalFinished, result: &result})
+		}
 	case opInspect:
 		c.settleInspections(ctx, result)
 		c.finished = append(c.finished, action{kind: actionCopiesChecked, result: &result})
@@ -207,7 +221,7 @@ func (c *Controller) settleInspections(ctx context.Context, result outcome) {
 		var err error
 		if found.State.unresolved() {
 			// A late error must not defer a replacement copy.
-			obj := c.current.Load()
+			obj := c.view.object.Load()
 			if obj == nil || !target.matches(cacheRow(obj, target.uid), cacheSelection(obj, target.uid)) {
 				continue
 			}
@@ -218,6 +232,9 @@ func (c *Controller) settleInspections(ctx context.Context, result outcome) {
 }
 
 func operationLabel(kind opKind, key string) string {
+	if kind == opRemove {
+		return "delete/" + key
+	}
 	if kind == opClean {
 		return cacheCleanKey
 	}
@@ -230,7 +247,7 @@ func (c *Controller) recordLocalResult(ctx context.Context, kind opKind, key str
 		return
 	}
 	log.FromContext(ctx).Error(err, "Node cache operation failed", "operation", operationLabel(kind, key))
-	var failure localFailure
+	failure := localFailure{kind: kind}
 	if target != nil {
 		failure.purpose = target.purpose
 	}
@@ -259,5 +276,5 @@ func report(ctx context.Context, operation string, err error, lastError *string)
 
 func (c *Controller) deferredInspection(uid string, purpose inspectionPurpose) bool {
 	failure, deferred := c.failures[uid]
-	return deferred && failure.purpose == purpose
+	return deferred && failure.kind == opInspect && failure.purpose == purpose
 }
