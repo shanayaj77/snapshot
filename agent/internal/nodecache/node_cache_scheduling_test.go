@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
@@ -55,6 +57,113 @@ func TestNodeCacheMixedSelectionOnlyInspectsNewCopy(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, []string{"content-uid"}, h.broker.inspected())
 		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+	})
+}
+
+func TestNodeCacheCleanupRetriesEachMinuteWithoutHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		h.broker.storeUnavailable = true
+		var cleans atomic.Int64
+		h.broker.clean = func(context.Context) error { cleans.Add(1); return errors.New("cleanup unavailable") }
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		for len(h.patches) > 0 {
+			<-h.patches
+		}
+		for i := range 2 {
+			attempt := int64(i + 1)
+			require.Equal(t, attempt, cleans.Load())
+			for len(h.progress) > 0 {
+				<-h.progress
+			}
+			h.clock.Step(time.Minute - time.Second)
+			synctest.Wait()
+			require.Equal(t, attempt, cleans.Load(), "cleanup retried before one minute")
+			require.Empty(t, h.progress, "store polling must respect cleanup backoff")
+			require.Empty(t, h.patches)
+			h.clock.Step(time.Second)
+			synctest.Wait()
+		}
+		require.Equal(t, int64(3), cleans.Load())
+		require.NotContains(t, cacheOperations(h.broker), "stage")
+		live := &snapshotv1alpha1.SnapshotNodeCache{}
+		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+		require.Empty(t, live.Status.Snapshots)
+	})
+}
+
+func TestNodeCacheLocalRetryContinuesWithoutWaitingHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		other := obj.Spec.Snapshots[0]
+		other.ContentUID, other.ArtifactUID, other.ContentName = "other", "other", "other"
+		obj.Spec.Snapshots = append(obj.Spec.Snapshots, other)
+		row := cachePending(obj.Spec.Snapshots[0], nil)
+		row.Attempts = 1
+		obj.Status.Snapshots = append(obj.Status.Snapshots, *row)
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		var checks int
+		h.broker.inspect = func(_ context.Context, uid string) (CopyStatus, error) {
+			if uid == "other" {
+				checks++
+				return CopyStatus{}, errCacheUnavailable
+			}
+			return CopyStatus{State: CopyAbsent}, nil
+		}
+		h.broker.stage = func(context.Context, FillRequest) (uint64, error) {
+			h.clock.Step(20 * time.Second)
+			return 0, errCacheDiskFull
+		}
+		h.start()
+		h.call("abort")
+		synctest.Wait()
+		failed := readNodeCache(t, h)
+		require.EqualValues(t, 2, cacheRow(failed, "content-uid").Attempts)
+		require.Equal(t, 1, checks)
+
+		// Retry discovery at 60s. The completed fill needs no heartbeat.
+		h.clock.Step(40 * time.Second)
+		synctest.Wait()
+		require.Equal(t, 2, checks)
+		require.Equal(t, failed.Status.UpdatedAt, readNodeCache(t, h).Status.UpdatedAt)
+		h.clock.Step(20 * time.Second)
+		synctest.Wait()
+		live := readNodeCache(t, h)
+		require.Equal(t, failed.Status.UpdatedAt, live.Status.UpdatedAt)
+		require.Equal(t, 2, checks)
+		require.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
+	})
+}
+
+func TestNodeCacheUnsyncedGrantWithdrawalBeforeReadiness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		h.broker.storeUnavailable = true
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		for len(h.patches) > 0 {
+			<-h.patches
+		}
+		for range 15 {
+			h.clock.Step(5 * time.Second)
+			synctest.Wait()
+		}
+		require.Empty(t, h.patches)
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+		h.edit(withdrawCacheGrant)
+		synctest.Wait()
+		h.broker.storeUnavailable = false
+		h.clock.Step(2 * time.Minute)
+		synctest.Wait()
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, 0) })
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
 	})
 }
 
@@ -161,6 +270,90 @@ func TestNodeCacheStatusPassUsesAcceptedRead(t *testing.T) {
 	}
 }
 
+func TestNodeCacheAttemptProbeRejectsWithdrawalAndReplacement(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace-%t", replace), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(true)
+				entered, release := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				defer once.Do(func() { close(release) })
+				var first atomic.Bool
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+					if _, ok := result.(*snapshotv1alpha1.PodSnapshotContent); ok && !first.Swap(true) {
+						close(entered)
+						<-release
+					}
+					return cl.Get(ctx, key, result, opts...)
+				}})
+				h.start()
+				h.call("clean")
+				select {
+				case <-entered:
+				case <-time.After(10 * time.Second):
+					t.Fatal("attempt probe did not start")
+				}
+				if replace {
+					require.NoError(t, h.client.Delete(h.queryContext, obj))
+					replacement := obj.DeepCopy()
+					replacement.UID = "new-cache"
+					replacement.ResourceVersion = ""
+					replacement.Spec.Snapshots = nil
+					replacement.Spec.Source = nil
+					require.NoError(t, h.client.Create(h.queryContext, replacement))
+					h.controller.wakeController()
+				} else {
+					h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = nil; o.Spec.Source = nil })
+				}
+				synctest.Wait()
+				once.Do(func() { close(release) })
+				synctest.Wait()
+				live := &snapshotv1alpha1.SnapshotNodeCache{}
+				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
+				require.Empty(t, live.Status.Snapshots)
+				require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+			})
+		})
+	}
+}
+
+func TestNodeCacheTerminalPermissionFailureBecomesIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		row := cachePending(obj.Spec.Snapshots[0], nil)
+		row.Attempts = 2
+		stamp := metav1.NewTime(time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC))
+		row.LastFailureTime = &stamp
+		obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*row}
+		var h *cacheHarness
+		var gets atomic.Int64
+		h = newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
+			if _, ok := result.(*snapshotv1alpha1.SnapshotNodeCache); ok && ctx != h.queryContext {
+				gets.Add(1)
+			}
+			return cl.Get(ctx, key, result, opts...)
+		}})
+		denyCacheInspection(t, h, "manifest")
+		h.start()
+		h.call("clean")
+		failed := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed))
+		require.EqualValues(t, 3, cacheRow(failed, "content-uid").Attempts)
+		h.edit(withdrawCacheGrant)
+		synctest.Wait()
+		for len(h.patches) > 0 {
+			<-h.patches
+		}
+		before := gets.Load()
+		for range 10 {
+			h.clock.Step(time.Minute)
+			synctest.Wait()
+		}
+		require.Equal(t, before, gets.Load())
+		require.Empty(t, h.patches)
+		require.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
+	})
+}
+
 func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(false)
@@ -221,6 +414,52 @@ func TestNodeCacheFullRowTableDoesNotReadForACopyItCannotInspect(t *testing.T) {
 		})
 		t.Logf("after freeing a row: %d content reads", inspections.Load()-inspectionsBefore)
 		require.Equal(t, inspectionsBefore+1, inspections.Load(), "the inspection retries when a row is free")
+	})
+}
+
+func TestNodeCacheInspectionTimeoutDoesNotBlockOtherTargets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(false)
+		for i := 1; i < snapshotv1alpha1.NodeCacheMaxSnapshots; i++ {
+			s := *obj.Spec.Snapshots[0].DeepCopy()
+			s.ContentUID = fmt.Sprintf("other-%d", i)
+			s.ArtifactUID = s.ContentUID
+			s.ContentName = s.ContentUID
+			obj.Spec.Snapshots = append(obj.Spec.Snapshots, s)
+		}
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		var attempts, others atomic.Int32
+		h.broker.inspect = func(ctx context.Context, uid string) (CopyStatus, error) {
+			if uid != "content-uid" {
+				others.Add(1)
+				return CopyStatus{State: CopyAbsent}, nil
+			}
+			switch attempts.Add(1) {
+			case 1:
+				return CopyStatus{}, context.DeadlineExceeded
+			case 2:
+				return CopyStatus{}, errCacheUnavailable
+			default:
+				return CopyStatus{State: CopyAbsent}, nil
+			}
+		}
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		require.Equal(t, int32(1), attempts.Load())
+		require.Equal(t, int32(snapshotv1alpha1.NodeCacheMaxSnapshots-1), others.Load())
+		h.tick(time.Minute)
+		synctest.Wait()
+		require.Equal(t, int32(2), attempts.Load())
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, 0) })
+		synctest.Wait()
+		require.Equal(t, int32(2), attempts.Load())
+		h.tick(time.Minute)
+		h.call("stage")
+		h.call("commit")
+		r := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+		require.Zero(t, cacheRow(r, "content-uid").Attempts)
 	})
 }
 
@@ -289,7 +528,8 @@ func TestCacheDiscoveryWaitsForCleanup(t *testing.T) {
 		close(release)
 		synctest.Wait()
 		require.NoError(t, err)
-		require.Empty(t, current.Status.Snapshots, "deselection still applies during cleanup")
+		require.NotNil(t, cacheRow(current, "old"))
+		require.Nil(t, cacheRow(readNodeCache(t, h), "old"))
 		require.Empty(t, before)
 		require.Equal(t, []string{"clean"}, calls)
 		require.Equal(t, []string{"content-uid"}, h.broker.inspected())

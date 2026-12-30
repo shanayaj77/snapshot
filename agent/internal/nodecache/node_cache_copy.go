@@ -6,6 +6,7 @@ package nodecache
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
@@ -86,12 +87,17 @@ func (c *Controller) inspectCopy(ctx context.Context, uid string) finding {
 
 // inspect looks at one copy. It never changes the disk.
 func (c *Controller) inspect(ctx context.Context, target inspection) finding {
-	artifactUID := target.snapshot.ArtifactUID
-	if artifactUID == "" {
+	// Check source identity separately from the local directory name.
+	artifactUID := target.artifactUID
+	if artifactUID == "" && target.snapshot != nil {
+		artifactUID = target.snapshot.ArtifactUID
+	}
+	if target.snapshot != nil && (artifactUID == "" || target.snapshot.ArtifactUID != artifactUID) {
 		return finding{CopyStatus: CopyStatus{State: CopyUnknown}, err: errCacheInvalidCopy}
 	}
 	found := c.inspectCopy(ctx, target.uid)
-	if found.State != CopyPresent {
+	// A live fill already validated its source before Commit.
+	if found.State != CopyPresent || target.snapshot == nil || target.commitFailure != nil {
 		return found
 	}
 	content, err := c.readContent(ctx, target.snapshot.ContentName)
@@ -131,36 +137,55 @@ func cacheContentIdentity(content *snapshotv1alpha1.PodSnapshotContent) (string,
 	return uid, importedContainer, nil
 }
 
-func (c *Controller) needsDiscovery(next *snapshotv1alpha1.SnapshotNodeCache, s *snapshotv1alpha1.NodeCacheSnapshot) bool {
-	return s.ArtifactUID != "" && cacheRow(next, s.ContentUID) == nil && !c.failures[s.ContentUID]
-}
-
-func (c *Controller) discoveryChecks(next *snapshotv1alpha1.SnapshotNodeCache) []inspection {
-	if len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
-		return nil
-	}
-	var targets []inspection
-	for i := range next.Spec.Snapshots {
-		selected := &next.Spec.Snapshots[i]
-		if c.needsDiscovery(next, selected) {
-			targets = append(targets, inspection{uid: selected.ContentUID, snapshot: selected.DeepCopy()})
+// Recover interrupted attempts before discovering other selected copies.
+func (c *Controller) pendingChecks(next *snapshotv1alpha1.SnapshotNodeCache) []inspection {
+	for i := range next.Status.Snapshots {
+		row := &next.Status.Snapshots[i]
+		if row.State == snapshotv1alpha1.NodeCacheCopyFilling && !c.deferredInspection(row.ContentUID, resolveFill) {
+			return []inspection{{purpose: resolveFill, uid: row.ContentUID, from: row.State, commitFailure: c.commitFailure,
+				artifactUID: cacheRowArtifactUID(row), snapshot: cacheSelection(next, row.ContentUID).DeepCopy()}}
 		}
 	}
-	return targets
+	return nil
 }
 
-func (c *Controller) planCopies(next *snapshotv1alpha1.SnapshotNodeCache, work *plannedWork) {
-	if targets := c.discoveryChecks(next); len(targets) > 0 {
-		work.local = &operation{kind: opInspect, targets: targets}
+// A Pending grant can use a local copy at capacity without a download.
+func needsPendingDiscovery(next *snapshotv1alpha1.SnapshotNodeCache, grant *snapshotv1alpha1.NodeCacheSnapshot, free uint64) bool {
+	if grant == nil || free != 0 {
+		return false
 	}
+	row := cacheRow(next, grant.ContentUID)
+	return row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending &&
+		(!checkedPending(row) || row.ArtifactUID != grant.ArtifactUID)
+}
+
+func (c *Controller) discoveryChecks(next *snapshotv1alpha1.SnapshotNodeCache, grant *snapshotv1alpha1.NodeCacheSnapshot,
+	free uint64,
+) []inspection {
+	var checks []inspection
+	if needsPendingDiscovery(next, grant, free) && !c.deferredInspection(grant.ContentUID, discoverCopy) {
+		checks = append(checks, inspection{purpose: discoverCopy, uid: grant.ContentUID, from: snapshotv1alpha1.NodeCacheCopyPending, snapshot: grant.DeepCopy()})
+	}
+	if len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+		return checks
+	}
+	for i := range next.Spec.Snapshots {
+		s := &next.Spec.Snapshots[i]
+		if s.ArtifactUID == "" || cacheRow(next, s.ContentUID) != nil || c.deferredInspection(s.ContentUID, discoverCopy) {
+			continue
+		}
+
+		checks = append(checks, inspection{purpose: discoverCopy, uid: s.ContentUID, snapshot: s.DeepCopy()})
+	}
+	return checks
 }
 
 // Report existing copies first so they get any remaining status rows.
-func (c *Controller) onCopiesChecked(next *snapshotv1alpha1.SnapshotNodeCache, result *outcome) {
+func (c *Controller) onCopiesChecked(next *snapshotv1alpha1.SnapshotNodeCache, result *outcome, now time.Time) {
 	for _, present := range []bool{true, false} {
 		for i, found := range result.findings {
 			if !found.State.unresolved() && (found.State == CopyPresent) == present {
-				result.op.targets[i].onCopyChecked(next, found)
+				c.onCopyChecked(next, result.op.targets[i], found, now)
 			}
 		}
 	}
@@ -168,24 +193,54 @@ func (c *Controller) onCopiesChecked(next *snapshotv1alpha1.SnapshotNodeCache, r
 
 // A result can outlive the status row or the selected directory it describes.
 func (target inspection) matches(row *snapshotv1alpha1.NodeCacheSnapshotStatus, selected *snapshotv1alpha1.NodeCacheSnapshot) bool {
-	return row == nil && selected != nil && sameSelection(target.snapshot, selected)
+	var state snapshotv1alpha1.NodeCacheCopyState
+	if row != nil {
+		state = row.State
+		if target.artifactUID != "" && target.artifactUID != cacheRowArtifactUID(row) {
+			return false
+		}
+	}
+	if state != target.from {
+		return false
+	}
+	if target.snapshot == nil || selected == nil {
+		// An interrupted fill can publish even after its selection is gone.
+		return target.purpose == resolveFill
+	}
+	return sameSelection(target.snapshot, selected)
 }
 
-func (target inspection) onCopyChecked(next *snapshotv1alpha1.SnapshotNodeCache, found finding) {
+func (c *Controller) onCopyChecked(next *snapshotv1alpha1.SnapshotNodeCache, target inspection, found finding, now time.Time) {
 	row, selected := cacheRow(next, target.uid), cacheSelection(next, target.uid)
 	if !target.matches(row, selected) {
 		return
 	}
-	recordDiscoveredCopy(next, selected, found)
+	switch target.purpose {
+	case resolveFill:
+		target.recoverFill(next, row, selected, found, now)
+	case discoverCopy:
+		c.recordDiscoveredCopy(next, row, selected, found)
+	}
 }
 
-func recordDiscoveredCopy(next *snapshotv1alpha1.SnapshotNodeCache, selected *snapshotv1alpha1.NodeCacheSnapshot, found finding) {
-	if len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+func (c *Controller) recordDiscoveredCopy(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv1alpha1.NodeCacheSnapshotStatus,
+	selected *snapshotv1alpha1.NodeCacheSnapshot, found finding,
+) {
+	if row != nil {
+		if !cacheGrantMatches(next, *selected) {
+			return
+		}
+	} else if len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
 		return
 	}
 	if found.State == CopyPresent {
-		row := snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: selected.ContentUID}
-		setRow(next, readyRow(row, selected.ArtifactUID, found.Size))
+		setRow(next, readyRow(*cachePending(*selected, nil), selected.ArtifactUID, found.Size))
+		return
+	}
+	if row != nil {
+		if free, err := cacheFreeBytes(next, c.maxSize); err == nil && free == 0 {
+			setRow(next, *refusedRow(*selected, row))
+		}
 		return
 	}
 	// Remember which source was checked so a later grant can use that result.
