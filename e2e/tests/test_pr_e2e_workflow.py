@@ -209,6 +209,7 @@ def test_pod_group_job_uses_the_same_cpu_install_and_requires_group_tests(jobs):
         "test_pod_group_tcp",
         "test_only_selected_nodes_hold_a_node_cache_copy",
         "test_fills_on_two_nodes_stay_within_the_store_limit",
+        "test_a_failed_fill_releases_the_slot_before_retry",
         "test_a_copy_in_use_is_removed_only_after_its_restore_ends",
         "test_a_copy_reselected_while_removing_is_removed_and_filled_again",
     }
@@ -296,12 +297,13 @@ def test_policy_jobs_use_disposable_releases_and_separate_backends():
     two_node_cases = {
         "test_only_selected_nodes_hold_a_node_cache_copy",
         "test_fills_on_two_nodes_stay_within_the_store_limit",
+        "test_a_failed_fill_releases_the_slot_before_retry",
         "test_a_copy_in_use_is_removed_only_after_its_restore_ends",
         "test_a_copy_reselected_while_removing_is_removed_and_filled_again",
     }
     pr_cases = {
         "test_the_last_policy_removes_an_s3_node_cache_copy",
-        "test_an_imported_s3_snapshot_is_cached_in_its_original_directory",
+        "test_imported_s3_snapshots_use_the_local_content_directory",
         "test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed",
     }
     capacity = "test_an_s3_copy_over_the_size_limit_fails_and_the_other_copy_stays"

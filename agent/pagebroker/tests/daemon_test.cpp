@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -1464,15 +1465,31 @@ TEST(DaemonFrameTest, AcceptsRequestsUpToOneMiBAndRejectsLargerFrames)
 }
 
 namespace {
+// Installed only in the forked daemon. Stop at the first directory scan so
+// cancellation is observed after Inspect has acquired its reader.
+std::function<void()> on_directory_scan;
+}  // namespace
+
+extern "C" DIR* __real_fdopendir(int);
+extern "C" DIR* __wrap_fdopendir(int fd)
+{
+  if (on_directory_scan)
+    on_directory_scan();
+  return __real_fdopendir(fd);
+}
+
+namespace {
 // Own the process even when a socket assertion fails. Restart tests use a
 // separate process so SIGKILL leaves the same disk state as a broker crash.
 class CacheDaemonProcess {
  public:
-  explicit CacheDaemonProcess(const DaemonOptions& options)
+  explicit CacheDaemonProcess(const DaemonOptions& options, std::function<void()> on_scan = {})
   {
     pid_ = fork();
-    if (pid_ == 0)
+    if (pid_ == 0) {
+      on_directory_scan = std::move(on_scan);
       _exit(static_cast<int>(RunDaemon(options)));
+    }
   }
 
   ~CacheDaemonProcess()
@@ -1507,7 +1524,7 @@ CacheDaemonOptions(const Path& root)
 }
 
 bool
-ReadCacheCleanupEvent(int pipe)
+ReadCacheEvent(int pipe)
 {
   pollfd event{.fd = pipe, .events = POLLIN, .revents = 0};
   char value = 0;
@@ -1536,7 +1553,7 @@ TEST(DaemonNodeCacheTest, CacheMaintenanceUsesOnlyRequestIDs)
   test::ConfigureCacheFill(fill, options.storage_root);
   CacheDaemonProcess daemon(options);
   const auto staged = CacheRequest(options, fill);
-  ASSERT_TRUE(staged && staged->has_fill_node_cache_complete());
+  ASSERT_TRUE(staged && staged->has_node_cache_fill_staged());
   fill.mutable_commit();
   const auto committed = CacheRequest(options, fill);
   ASSERT_TRUE(committed && committed->has_commit_complete());
@@ -1554,7 +1571,7 @@ TEST(DaemonNodeCacheTest, CacheMaintenanceUsesOnlyRequestIDs)
   const auto inspected = CacheRequest(options, query);
   ASSERT_TRUE(inspected);
   EXPECT_EQ(inspected->inspect_node_cache_copy_complete().state(), v1::MANAGED);
-  EXPECT_EQ(inspected->inspect_node_cache_copy_complete().size_bytes(), staged->fill_node_cache_complete().size_bytes());
+  EXPECT_EQ(inspected->inspect_node_cache_copy_complete().size_bytes(), staged->node_cache_fill_staged().size_bytes());
 
   query.set_request_id("abort-fills");
   query.mutable_abort_tracked_node_cache_fills();
@@ -1565,6 +1582,54 @@ TEST(DaemonNodeCacheTest, CacheMaintenanceUsesOnlyRequestIDs)
   query.mutable_delete_node_cache_copy()->set_artifact_uid("fill-uid");
   const auto deleted = CacheRequest(options, query);
   EXPECT_TRUE(deleted && deleted->has_delete_node_cache_copy_complete());
+}
+
+TEST(DaemonNodeCacheTest, DisconnectAndShutdownCancelInspectionDuringDirectoryScan)
+{
+  for (bool shutdown_daemon : {false, true}) {
+    SCOPED_TRACE(shutdown_daemon);
+    test::TemporaryDirectory root;
+    const auto options = CacheDaemonOptions(root.path());
+    const auto copy = options.node_cache_root / "artifacts/uid";
+    fs::create_directories(copy / "containers/main");
+    std::ofstream(copy / ".snapshot-managed").close();
+    int events[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, events), 0);
+    FileDescriptor parent(events[0]), child(events[1]);
+    CacheDaemonProcess daemon(options, [&] {
+      if (write(child.get(), "r", 1) != 1 || !ReadCacheEvent(child.get()))
+        _exit(101);
+      if (shutdown_daemon)
+        raise(SIGTERM);
+    });
+
+    Request query;
+    query.set_request_id("inspect");
+    query.mutable_inspect_node_cache_copy()->set_artifact_uid("uid");
+    FileDescriptor socket(Connect(options.socket_path));
+    ASSERT_GE(socket.get(), 0);
+    const auto bytes = query.SerializeAsString();
+    ASSERT_TRUE(SendFrame(socket.get(), bytes.size(), bytes));
+    ASSERT_TRUE(ReadCacheEvent(parent.get()));
+    // Half-close the client so we can still read the cancellation response.
+    if (!shutdown_daemon) {
+      ASSERT_EQ(shutdown(socket.get(), SHUT_WR), 0);
+    }
+    ASSERT_EQ(write(parent.get(), "r", 1), 1);
+    const auto result = ReadResponse(socket.get());
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->failure().code(), Failure::UNAVAILABLE);
+    if (shutdown_daemon) {
+      const auto status = daemon.Stop();
+      ASSERT_TRUE(WIFEXITED(status));
+      EXPECT_EQ(WEXITSTATUS(status), static_cast<int>(ExitCode::SUCCESS));
+    } else {
+      query.set_request_id("delete");
+      query.mutable_delete_node_cache_copy()->set_artifact_uid("uid");
+      const auto removed = CacheRequest(options, query);
+      ASSERT_TRUE(removed && removed->has_delete_node_cache_copy_complete());
+    }
+  }
 }
 
 TEST(DaemonNodeCacheTest, ManagedRestartFinishesTheRealDetachedCopy)
@@ -1602,7 +1667,7 @@ TEST(DaemonNodeCacheTest, ManagedRestartFinishesTheRealDetachedCopy)
     request.mutable_delete_node_cache_copy()->set_artifact_uid("content-uid");
     const auto bytes = request.SerializeAsString();
     ASSERT_TRUE(SendFrame(socket, bytes.size(), bytes));
-    ASSERT_TRUE(ReadCacheCleanupEvent(event_read.get()));
+    ASSERT_TRUE(ReadCacheEvent(event_read.get()));
     EXPECT_FALSE(fs::exists(published));
     EXPECT_TRUE(fs::exists(detached / "containers/main/image"));
     const auto status = daemon.Stop(SIGKILL);

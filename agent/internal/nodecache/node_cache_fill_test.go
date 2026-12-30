@@ -65,7 +65,7 @@ func TestNodeCacheWithdrawalAbortsWithoutCharging(t *testing.T) {
 }
 
 func TestNodeCacheRejectsUnpublishedContent(t *testing.T) {
-	for _, kind := range []string{"legacy", "wrong UID", "unready", "missing handle", "duplicate", "multiple containers"} {
+	for _, kind := range []string{"legacy", "wrong UID", "unready", "missing handle", "duplicate", "extra publication", "invalid binding", "duplicate containers", "empty containers", "invalid container", "multiple containers"} {
 		t.Run(kind, func(t *testing.T) {
 			obj, content := cacheFixture(true)
 			switch kind {
@@ -79,9 +79,19 @@ func TestNodeCacheRejectsUnpublishedContent(t *testing.T) {
 				content.Status.Storage.Artifacts[0].ArtifactHandle = ""
 			case "duplicate":
 				content.Status.Storage.Artifacts = append(content.Status.Storage.Artifacts, content.Status.Storage.Artifacts[0])
+			case "extra publication":
+				content.Status.Storage.Artifacts = append(content.Status.Storage.Artifacts, snapshotv1alpha1.PublishedContainerArtifact{ContainerName: "extra", ArtifactHandle: "opaque-extra"})
+			case "invalid binding":
+				content.Spec.Storage.StoreID = "invalid"
+			case "duplicate containers":
+				content.Spec.Source.PodRef.Containers = []string{"main", "main"}
+			case "empty containers":
+				content.Spec.Source.PodRef.Containers = nil
+			case "invalid container":
+				content.Spec.Source.PodRef.Containers = []string{"../main"}
 			case "multiple containers":
 				content.Spec.Source.PodRef.Containers = append(content.Spec.Source.PodRef.Containers, "other")
-				content.Status.Storage.Artifacts = append(content.Status.Storage.Artifacts, snapshotv1alpha1.PublishedContainerArtifact{ContainerName: "other", ArtifactHandle: "second-opaque"})
+				content.Status.Storage.Artifacts = append([]snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "other", ArtifactHandle: "second-opaque"}}, content.Status.Storage.Artifacts...)
 			}
 			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
 			// The attempt must fail even when Abort is unavailable.
@@ -89,7 +99,7 @@ func TestNodeCacheRejectsUnpublishedContent(t *testing.T) {
 			h.start()
 			if kind == "multiple containers" {
 				request := h.call("stage")
-				assert.Equal(t, content.Status.Storage.Artifacts, request.request.Publications)
+				assert.Equal(t, []snapshotv1alpha1.PublishedContainerArtifact{content.Status.Storage.Artifacts[1], content.Status.Storage.Artifacts[0]}, request.request.Sources)
 				h.call("commit")
 				h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 				assert.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
@@ -370,7 +380,7 @@ func TestNodeCacheActiveFill(t *testing.T) {
 	}
 }
 
-func TestNodeCacheFillStartsSoonAfterStoreBecomesReady(t *testing.T) {
+func TestNodeCacheStoreReadinessRetriesWithoutWatchEvent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(true)
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
@@ -380,16 +390,12 @@ func TestNodeCacheFillStartsSoonAfterStoreBecomesReady(t *testing.T) {
 		synctest.Wait()
 		require.NotContains(t, cacheOperations(h.broker), "stage")
 		h.broker.storeUnavailable = false
-		for range 6 {
-			h.clock.Step(time.Second)
-			synctest.Wait()
-			for _, call := range h.broker.recorded() {
-				if call.operation == "stage" {
-					return
-				}
-			}
-		}
-		require.Contains(t, cacheOperations(h.broker), "stage", "store readiness must start the fill within six seconds without a watch notification")
+		h.clock.Step(time.Minute - time.Second)
+		synctest.Wait()
+		require.NotContains(t, cacheOperations(h.broker), "stage")
+		h.clock.Step(time.Second)
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
 	})
 }
 
@@ -426,6 +432,44 @@ func TestNodeCacheUnsyncedStoreDoesNotPollWithoutAnEligibleFill(t *testing.T) {
 				h.clock.Step(2 * time.Minute)
 				synctest.Wait()
 				require.Empty(t, h.progress, "store readiness cannot enable this fill")
+			})
+		})
+	}
+}
+
+func TestCacheDiscoveryRequiresVerifiedIdentity(t *testing.T) {
+	for _, missingContent := range []bool{false, true} {
+		name := "published metadata missing"
+		if missingContent {
+			name = "content missing"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(true)
+				content.Status.Storage = nil
+				persisted := content
+				if missingContent {
+					persisted = nil
+				}
+				h := newCacheHarness(t, obj, persisted, interceptor.Funcs{})
+				h.broker.inspect = func(context.Context, string) (CopyStatus, error) {
+					return CopyStatus{State: CopyPresent, Size: 23}, nil
+				}
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				if missingContent {
+					live := readNodeCache(t, h)
+					require.Empty(t, live.Status.Snapshots)
+					require.Empty(t, live.Status.LastGrantUID)
+					require.NoError(t, h.client.Create(h.queryContext, content))
+					h.tick(time.Minute)
+					synctest.Wait()
+				}
+				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+				require.EqualValues(t, 23, ready.Status.Used.Value())
+				require.Equal(t, obj.Spec.Source.GrantUID, ready.Status.LastGrantUID)
+				require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 			})
 		})
 	}

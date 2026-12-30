@@ -15,14 +15,14 @@ import pytest
 from snapshot_e2e import node_cache as cache
 
 
-def _object(name, uid, *, grant=False, state="Pending"):
+def _object(name, uid, *, grant=False, state="Pending", grant_uid="first"):
     spec = {"snapshots": [{"contentUID": "content", "artifactUID": "content", "policies": ["policy"]}]}
     if grant:
-        spec["source"] = {"contentUID": "content", "from": "Store", "grantedAt": "2026-12-01T00:00:00Z"}
+        spec["source"] = {"contentUID": "content", "from": "Store", "grantUID": grant_uid, "grantedAt": "2026-12-01T00:00:00Z"}
     row = {"contentUID": "content", "state": state, "lastTransitionTime": "2026-12-01T00:00:01Z"}
     if state in {"Filling", "Ready", "Removing"}:
         row["artifactUID"] = "content"
-    return {"metadata": {"name": name, "uid": uid}, "spec": spec, "status": {"snapshots": [row]}}
+    return {"metadata": {"name": name, "uid": uid}, "spec": spec, "status": {"snapshots": [row], "lastGrantUID": grant_uid}}
 
 
 def _watch(monkeypatch):
@@ -53,6 +53,24 @@ def test_grant_watch_requires_waiter_grants_and_completions(monkeypatch):
         assert not value.evidence()[name].released
         value.accept("MODIFIED", _object(name, uid, state="Ready"))
         assert value.evidence()[name].released
+
+
+def test_grant_watch_distinguishes_retries_from_heartbeats(monkeypatch):
+    value = _watch(monkeypatch)
+    first = _object("node", "a", grant=True, state="Filling")
+    value.accept("ADDED", first)
+    value.accept("MODIFIED", first)
+    failed = _object("node", "a")
+    failed["status"]["snapshots"][0]["attempts"] = 1
+    value.accept("MODIFIED", failed)
+    assert value.evidence()["node"].released_failure == "first"
+    with pytest.raises(AssertionError, match="reused failed grant"):
+        value.accept("MODIFIED", first)
+    value.accept("MODIFIED", _object("node", "a", grant=True, state="Filling", grant_uid="second"))
+    value.accept("MODIFIED", _object("node", "a", state="Ready", grant_uid="second"))
+    result = value.evidence()["node"]
+    assert result.attempts == ("first", "second")
+    assert result.failed and result.released
 
 
 def test_grant_watch_never_combines_replaced_objects(monkeypatch):
@@ -183,7 +201,7 @@ def test_cache_reset_requires_exclusive_ownership(monkeypatch, case):
 
 
 @pytest.mark.parametrize("physical", ["content", "imported-directory"])
-def test_directory_matches_content_even_when_spec_and_status_agree(monkeypatch, physical):
+def test_source_matches_content_even_when_spec_and_status_agree(monkeypatch, physical):
     value = _managed()
     value.copies["content"] = physical
     obj = _object("node", "cache", state="Ready")
@@ -221,17 +239,17 @@ def test_release_cleanup_rolls_back_even_when_rollout_checks_fail(monkeypatch):
     ]
 
 
-def test_cleanup_matches_logical_rows_and_physical_directories(monkeypatch):
+def test_cleanup_uses_the_local_content_directory(monkeypatch):
     value = _managed()
     value.release.changed, value.release.nodes = True, ["node-a"]
-    value.copies, value.artifacts = {"local-content": "import-directory"}, {"import-directory"}
+    value.copies, value.artifacts = {"local-content": "source-uid"}, {"local-content"}
     rows, paths = [], []
     monkeypatch.setattr(value, "wait_untracked", lambda node, uid: rows.append((node, uid)))
     monkeypatch.setattr(value, "publication", lambda node, uid, **k: paths.append((node, uid)))
     monkeypatch.setattr(value, "script", lambda *a, **k: None)
     value.close()
     assert rows == [("node-a", "local-content")]
-    assert paths == [("node-a", "import-directory")]
+    assert paths == [("node-a", "local-content")]
 
 
 def test_inspection_refuses_the_preexisting_cache_root(monkeypatch):

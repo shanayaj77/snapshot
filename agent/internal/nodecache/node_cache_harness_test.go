@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -35,12 +35,11 @@ import (
 )
 
 type fakeCacheCall struct {
-	operation, id, uid, container string
-	at                            time.Time
-	request                       FillRequest
+	operation, id, uid string
+	at                 time.Time
+	request            FillRequest
 }
 type fakeCacheBroker struct {
-	probe            func(context.Context, string, string) (CopyState, error)
 	delete           func(context.Context, string) error
 	basePath         string
 	inspect          func(context.Context, string) (CopyStatus, error)
@@ -49,12 +48,12 @@ type fakeCacheBroker struct {
 	mu               sync.Mutex
 	history          []fakeCacheCall
 	inspections      []string
-	probes           []fakeCacheCall
-	calls            chan fakeCacheCall
-	stage            func(context.Context, FillRequest) (uint64, error)
-	commit           func(context.Context, string) error
-	clean            func(context.Context) error
-	abort            func(context.Context) error
+
+	calls  chan fakeCacheCall
+	stage  func(context.Context, FillRequest) (uint64, error)
+	commit func(context.Context, string) error
+	clean  func(context.Context) error
+	abort  func(context.Context) error
 }
 
 func (b *fakeCacheBroker) record(call fakeCacheCall) {
@@ -80,15 +79,15 @@ func (b *fakeCacheBroker) Clean(ctx context.Context) error {
 	return nil
 }
 func (b *fakeCacheBroker) Stage(ctx context.Context, r FillRequest) (uint64, error) {
-	b.record(fakeCacheCall{operation: "stage", id: r.TransactionID, uid: r.ArtifactUID, request: r})
+	b.record(fakeCacheCall{operation: "stage", id: r.TransactionID, uid: r.ContentUID, request: r})
 	if b.stage != nil {
 		return b.stage(ctx, r)
 	}
-	if _, err := os.Lstat(filepath.Join(b.basePath, ".delete", r.ArtifactUID)); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(b.basePath, ".delete", r.ContentUID)); !errors.Is(err, fs.ErrNotExist) {
 		return 0, errCacheUnavailable
 	}
-	if _, err := os.Lstat(filepath.Join(b.basePath, "artifacts", r.ArtifactUID)); !errors.Is(err, fs.ErrNotExist) {
-		return 0, errCacheConflict
+	if _, err := os.Lstat(filepath.Join(b.basePath, "artifacts", r.ContentUID)); !errors.Is(err, fs.ErrNotExist) {
+		return 0, errCacheCopyExists
 	}
 	return 10, nil
 }
@@ -127,8 +126,21 @@ type cacheHarness struct {
 func grantCacheCopy(obj *snapshotv1alpha1.SnapshotNodeCache, index int) {
 	obj.Spec.Source = &snapshotv1alpha1.NodeCacheSource{
 		ContentUID: obj.Spec.Snapshots[index].ContentUID,
+		GrantUID:   uuid.NewString(),
 		From:       snapshotv1alpha1.NodeCacheSourceFromStore,
 	}
+}
+
+func (h *cacheHarness) grant(index int) {
+	h.t.Helper()
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, index) })
+}
+
+// The destination was checked before the current transfer was granted.
+func pendingCacheFixture() (*snapshotv1alpha1.SnapshotNodeCache, *snapshotv1alpha1.PodSnapshotContent) {
+	obj, content := cacheFixture(true)
+	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*cachePending(obj.Spec.Snapshots[0], nil)}
+	return obj, content
 }
 
 func withdrawCacheGrant(obj *snapshotv1alpha1.SnapshotNodeCache) {
@@ -331,25 +343,18 @@ func (h *cacheHarness) retryCall(operation string) fakeCacheCall {
 	h.t.Helper()
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
-	// Drive at most one full removal backoff. An impossible wait must time out.
-	remaining := cacheRemovalRetryMaxSteps
-	h.tick(time.Second)
+	// The first Delete can still be returning when the test releases its reader.
+	h.tick(time.Minute)
 	for {
 		select {
 		case call := <-h.broker.calls:
 			if call.operation == operation {
 				return call
 			}
-			continue
 		case <-h.progress:
-		case <-h.patches:
+			h.tick(time.Minute)
 		case <-timer.C:
 			h.t.Fatalf("expected retried broker %s", operation)
-			return fakeCacheCall{}
-		}
-		if remaining > 0 {
-			remaining--
-			h.tick(time.Second)
 		}
 	}
 }
@@ -415,7 +420,7 @@ func (b *fakeCacheBroker) Inspect(ctx context.Context, uid string) (CopyStatus, 
 // Translate existing test fixtures to broker replies. PageBroker tests own layout safety.
 func (b *fakeCacheBroker) fixture(uid string) (CopyStatus, error) {
 	root := filepath.Join(b.basePath, "artifacts", uid)
-	if gone, err := localcopy.DirectoryAbsent(filepath.Join(b.basePath, ".delete", uid)); err != nil {
+	if gone, err := testutil.DirectoryAbsent(filepath.Join(b.basePath, ".delete", uid)); err != nil {
 		// PageBroker cannot establish the state of an unsafe cleanup path.
 		return CopyStatus{}, errCacheUnavailable
 	} else if !gone {
@@ -454,32 +459,6 @@ func (b *fakeCacheBroker) fixture(uid string) (CopyStatus, error) {
 		return err
 	})
 	return result, err
-}
-
-func (b *fakeCacheBroker) Probe(ctx context.Context, uid, container string) (CopyState, error) {
-	b.mu.Lock()
-	b.probes = append(b.probes, fakeCacheCall{uid: uid, container: container})
-	b.mu.Unlock()
-	if b.probe != nil {
-		return b.probe(ctx, uid, container)
-	}
-	if gone, err := localcopy.DirectoryAbsent(filepath.Join(b.basePath, ".delete", uid)); err != nil {
-		return CopyUnknown, err
-	} else if !gone {
-		return CopyRemoving, nil
-	}
-	path := filepath.Join(b.basePath, "artifacts", uid)
-	if container != "" {
-		path = filepath.Join(path, "containers", container)
-	}
-	absent, err := localcopy.DirectoryAbsent(path)
-	if err != nil {
-		return CopyUnknown, err
-	}
-	if absent {
-		return CopyAbsent, nil
-	}
-	return CopyPresent, nil
 }
 
 func waitMissingCheckBarrier(t *testing.T, reads <-chan string, name string) {

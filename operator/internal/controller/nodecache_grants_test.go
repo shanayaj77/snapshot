@@ -305,7 +305,7 @@ func TestSnapshotNodeCacheFailureOfOneNodeDoesNotBlockTheOthers(t *testing.T) {
 					// Both nodes need the second selected copy added to their spec.
 					cache.Spec.Snapshots = cache.Spec.Snapshots[:1]
 					if operation == "delete" && cache.Name == "n1" {
-						cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: cache.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+						cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: cache.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 					}
 				}
 				if _, ok := obj.(*corev1.Node); ok && operation == "delete" && obj.GetName() == "n1" {
@@ -522,7 +522,7 @@ func TestSnapshotNodeCacheStatusCapacityPreservesPending(t *testing.T) {
 				if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok && cache.Name == "a" {
 					cache.Status.Snapshots = occupiedCacheRows(tc.rows)
 					if tc.pending {
-						cache.Status.Snapshots[0] = snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: "uid-c2", State: snapshotv1alpha1.NodeCacheCopyPending, Attempts: 1, LastFailureTime: &metav1.Time{Time: nodeCacheNow}}
+						cache.Status.Snapshots[0] = snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: "uid-c2", State: snapshotv1alpha1.NodeCacheCopyPending, Attempts: 1, LastFailureTime: &metav1.Time{Time: nodeCacheNow.Add(-time.Minute)}}
 					}
 				}
 			}
@@ -907,7 +907,7 @@ func TestNodeCacheHeartbeatsExtendGrantWithoutChangingIssueTime(t *testing.T) {
 		require.NoError(t, cl.Status().Update(ctx, cache))
 		_, err = selectAndDispatch(ctx, r)
 		require.NoError(t, err)
-		require.Equal(t, "a", r.lastServed)
+		require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, cl))
 	}
 	now = now.Add(5 * time.Minute)
 	_, err = r.Reconcile(ctx, nodeCacheHolderCheck)
@@ -920,4 +920,27 @@ func TestNodeCacheHeartbeatsExtendGrantWithoutChangingIssueTime(t *testing.T) {
 	_, err = r.Reconcile(ctx, nodeCacheHolderCheck)
 	require.NoError(t, err)
 	require.Empty(t, storedGrants(t, cl))
+}
+
+func TestLegacyGrantWaitsOnlyForAnActiveFill(t *testing.T) {
+	for _, state := range []snapshotv1alpha1.NodeCacheCopyState{snapshotv1alpha1.NodeCacheCopyPending, snapshotv1alpha1.NodeCacheCopyFilling} {
+		t.Run(string(state), func(t *testing.T) {
+			cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a", source: "c1", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c1": state}})...).Build()
+			cache, err := getNodeCache(t, cl, "a")
+			require.NoError(t, err)
+			cache.Spec.Source.GrantUID = ""
+			require.NoError(t, cl.Update(t.Context(), cache))
+			_, err = selectAndDispatch(t.Context(), nodeCacheReconciler(cl, 1))
+			require.NoError(t, err)
+			live, err := getNodeCache(t, cl, "a")
+			require.NoError(t, err)
+			require.NotNil(t, live.Spec.Source)
+			require.Equal(t, "uid-c1", live.Spec.Source.ContentUID)
+			if state == snapshotv1alpha1.NodeCacheCopyPending {
+				require.NotEmpty(t, live.Spec.Source.GrantUID)
+			} else {
+				require.Empty(t, live.Spec.Source.GrantUID)
+			}
+		})
+	}
 }

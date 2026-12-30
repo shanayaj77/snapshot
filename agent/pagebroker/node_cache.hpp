@@ -4,15 +4,12 @@
 #pragma once
 
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
 #include "node_cache_access.hpp"
-
 #include "transfer/engine/transfer_engine.hpp"
 
 namespace snapshot::pagebroker {
@@ -39,39 +36,35 @@ class NodeCache {
   // Run once before the broker serves requests.
   void CleanupOnStartup() const;
   std::string CopyUidOf(const StorageBackend& source) const;
+  // Caller holds a reader or a publication lease for this UID.
   void CheckNoDetachedCopy(const std::string& uid) const;
+  // Caller holds a reader during the availability check.
   void CheckFillAvailable(const std::string& artifact_uid) const;
   bool enabled() const { return !root_.empty(); }
 
-  // Where a fill stages its files, and where the copy is published.
   Path FillDirectory(const std::string& artifact_uid, const std::string& transaction_id) const;
-  Path CopyDirectory(const std::string& artifact_uid) const;
 
   // Checks the request alone, before a transaction exists.
   static StorageBackend::KindCase ValidateFill(const v1::FillNodeCacheRequest& fill);
-  // The failure code of an error from a fill or its publication.
-  static Failure::Code FailureCode(const std::exception& error);
 
   // The caller holds transaction.mutex() and a reader for each cached source.
   void StageFill(PreparedFill prepared, const TransferEngine& engine,
       Transaction& transaction, const Path& fill_directory) const;
-  // Renames the staged fill to its copy directory. Caller holds transaction.mutex().
+  // Caller holds transaction.mutex() and the publication lease.
   void PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& fill);
 
   // Both calls require a reader. Only Inspect walks the copy to count bytes.
   v1::NodeCacheCopyState ProbeCopy(const std::string& uid, const std::string& container);
   v1::InspectNodeCacheCopyComplete InspectCopy(const std::string& uid, const std::function<void()>& check);
 
-  // Removes a copy. Refuses while a restore or fill reads it.
+  // Caller holds the removal lease for the entire operation.
   void DeleteCopy(const std::string& artifact_uid);
 
  private:
+  Path CopyDirectory(const std::string& artifact_uid) const;
   Path DetachedCopyPath(const std::string& uid) const;
   bool HasDetachedCopy(const std::string& uid) const;
 
-  inline static constexpr char kManagedCopyMarker[] = ".snapshot-managed";
-  // A stuck filesystem call can hold one handler. Retries never wait behind it.
-  std::mutex inspection_slot_;
   Path root_;
 };
 }  // namespace snapshot::pagebroker

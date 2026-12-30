@@ -73,12 +73,14 @@ uv run --locked --project e2e pytest \
   e2e/tests/test_node_cache_policy.py::test_an_s3_copy_withdrawn_during_its_fill_is_gone_after_an_agent_restart \
   e2e/tests/test_node_cache_policy.py::test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed \
   e2e/tests/test_node_cache_policy.py::test_a_manual_s3_copy_is_never_adopted_or_changed \
-  e2e/tests/test_node_cache_policy.py::test_an_imported_s3_snapshot_is_cached_in_its_original_directory \
+  e2e/tests/test_node_cache_policy.py::test_imported_s3_snapshots_use_the_local_content_directory \
   e2e/tests/test_node_cache_policy.py::test_an_s3_copy_over_the_size_limit_fails_and_the_other_copy_stays -vv
 ```
 
 The two-node cases change node labels and observe Store grants through
-release. They pause a reader during removal and check the source of a
+release. An empty directory on one node blocks the first fill. The other node
+uses the slot before the first gets a fresh grant and restores from its copy.
+The tests also pause a reader during removal and check the source of a
 second restore with and without reselection. They create both restore Pods
 before releasing CRIU, then check each restored application after release. Each restore must recover the
 application state and report the expected source for that Pod UID.

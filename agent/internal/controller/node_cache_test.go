@@ -244,7 +244,7 @@ func (a *nodeCacheTestAccess) Lookup(uid string) localcopy.Decision {
 	a.lookups = append(a.lookups, uid)
 	return a.decision
 }
-func (a *nodeCacheTestAccess) ReportMissing(d localcopy.Decision, _ string) {
+func (a *nodeCacheTestAccess) ReportMissing(d localcopy.Decision) {
 	a.missing = append(a.missing, d)
 }
 
@@ -295,7 +295,7 @@ func TestResolveRestoreArtifactUsesManagedCacheDecision(t *testing.T) {
 	}
 }
 
-func TestResolveImportedManagedNodeCacheUsesLocalLookupAndPhysicalPath(t *testing.T) {
+func TestResolveImportedManagedNodeCacheUsesLocalPathAndOriginalManifest(t *testing.T) {
 	w, _ := nodeCacheController(t)
 	content := importedContent("imported")
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
@@ -303,12 +303,13 @@ func TestResolveImportedManagedNodeCacheUsesLocalLookupAndPhysicalPath(t *testin
 	require.NoError(t, err)
 	access := &nodeCacheTestAccess{decision: localcopy.Decision{Ready: true, ContentUID: "imported-uid", ArtifactUID: "origin-uid", ContentName: "imported"}}
 	w.artifacts.nodeCacheAccess = access
-	path := testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "origin-uid", "origin-uid", "main")
+	path := testutil.WriteNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "imported-uid", "origin-uid", "main")
 	cached, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod", target, content)
 	require.NoError(t, err)
 	require.True(t, cached.NodeCache)
 	assert.Equal(t, path, cached.Path)
 	assert.Equal(t, "origin-uid", cached.ContentUID)
+	assert.Equal(t, "imported-uid", cached.CacheContentUID)
 	assert.Equal(t, []string{"imported-uid"}, access.lookups)
 	require.NoError(t, os.RemoveAll(path))
 	missing, reason := w.artifacts.resolveNodeCacheArtifact("pod", target)

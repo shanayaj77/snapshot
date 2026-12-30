@@ -57,7 +57,7 @@ spec:
                   properties:
                     artifactUID:
                       description: |-
-                        ArtifactUID identifies the directory of the copy. Imports use the UID
+                        ArtifactUID identifies the source checkpoint. Imports use the UID
                         in their artifact handle. Native copies use the content UID.
                       maxLength: 256
                       minLength: 1
@@ -68,7 +68,8 @@ spec:
                       minLength: 1
                       type: string
                     contentUID:
-                      description: ContentUID is the UID of the PodSnapshotContent.
+                      description: ContentUID identifies the local PodSnapshotContent
+                        and its managed directory.
                       maxLength: 36
                       minLength: 1
                       type: string
@@ -128,6 +129,12 @@ spec:
                     enum:
                     - Store
                     type: string
+                  grantUID:
+                    description: GrantUID identifies one authorized fill attempt.
+                      Each retry gets a new UID.
+                    maxLength: 36
+                    pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                    type: string
                   grantedAt:
                     description: GrantedAt is when the coordinator granted this source.
                     format: date-time
@@ -151,6 +158,12 @@ spec:
           status:
             description: SnapshotNodeCacheStatus reports the copies of one node.
             properties:
+              lastGrantUID:
+                description: LastGrantUID identifies the last incoming grant the agent
+                  claimed or completed.
+                maxLength: 36
+                pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                type: string
               maxSize:
                 anyOf:
                 - type: integer
@@ -167,10 +180,8 @@ spec:
                   properties:
                     artifactUID:
                       description: |-
-                        ArtifactUID optionally names the physical directory of the copy. Native
-                        copies use contentUID and imports use the artifact handle UID. Pending can
-                        name a directory checked before the first fill. Filling, Ready, Removing,
-                        and Failed/Missing record the directory of the copy.
+                        ArtifactUID identifies the source checked before the first fill or used
+                        for the copy. ContentUID names the local directory, even for imports.
                       maxLength: 256
                       minLength: 1
                       type: string
@@ -181,7 +192,8 @@ spec:
                       minimum: 0
                       type: integer
                     contentUID:
-                      description: ContentUID is the UID of the PodSnapshotContent.
+                      description: ContentUID identifies the local PodSnapshotContent
+                        and its managed directory.
                       maxLength: 36
                       minLength: 1
                       type: string

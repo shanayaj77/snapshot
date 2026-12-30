@@ -4,14 +4,15 @@
 package nodecache
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	"github.com/ai-dynamo/snapshot/api/storage/coordination"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/google/uuid"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -19,52 +20,33 @@ func (c *Controller) onFillWithdrawn() {
 	c.fill.cancel(errCacheWithdrawn)
 }
 
-// A retained result must not overwrite a newer fill of the same content.
-func (c *Controller) superseded(op *operation) bool {
-	return c.fill != nil && c.fill != op && c.fill.snapshot.ContentUID == op.snapshot.ContentUID
+type commitFailure struct {
+	contentUID, artifactUID, grantUID string
+	err                               error
+	at                                time.Time
 }
 
 // A late reply only applies to the same directory while it is still Filling.
-func (op *operation) fillingRow(obj *snapshotv1alpha1.SnapshotNodeCache) *snapshotv1alpha1.NodeCacheSnapshotStatus {
-	row := cacheRow(obj, op.snapshot.ContentUID)
-	if row == nil || row.State != snapshotv1alpha1.NodeCacheCopyFilling || cacheRowArtifactUID(row) != op.snapshot.ArtifactUID {
+func fillingRow(obj *snapshotv1alpha1.SnapshotNodeCache, contentUID, artifactUID, grantUID string) *snapshotv1alpha1.NodeCacheSnapshotStatus {
+	row := cacheRow(obj, contentUID)
+	if obj.Status.LastGrantUID != grantUID || row == nil || row.State != snapshotv1alpha1.NodeCacheCopyFilling || cacheRowArtifactUID(row) != artifactUID {
 		return nil
 	}
 	return row
 }
 
-// After a lost status reply, start the fill only if the object confirms it.
-func (c *Controller) onFillStartUnconfirmed(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache) {
-	op := c.unconfirmed
-	c.unconfirmed = nil
-	if c.fill != nil || op.fillingRow(obj) == nil {
-		return
-	}
-	if cacheGrantMatches(obj, op.snapshot) {
-		c.startOperation(ctx, op)
-		return
-	}
-	// The source was withdrawn before the fill started. This costs no attempt.
-	result := outcome{op: op, fill: fillCancelled}
-	c.onFillFinished(obj, &result)
-	// Keep the cancellation if the next status write also fails.
-	c.finished = append(c.finished, result)
+func (op *operation) matchesGrant(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+	return cacheGrantMatches(obj, op.snapshot) && obj.Spec.Source.GrantUID == op.grantUID
 }
 
-// fillCandidate checks eligibility independently of store readiness.
-func (c *Controller) fillCandidate(next *snapshotv1alpha1.SnapshotNodeCache, now time.Time) (*snapshotv1alpha1.NodeCacheSnapshot, uint64) {
+// The operator grants each attempt separately. Discovery must finish first.
+func (c *Controller) fillCandidate(next *snapshotv1alpha1.SnapshotNodeCache) (*snapshotv1alpha1.NodeCacheSnapshot, uint64) {
 	grant := cacheGrant(next)
-	if grant == nil || grant.ArtifactUID == "" {
-		return nil, 0
-	}
-	if c.fill != nil || !c.cleaned {
+	if c.fill != nil || grant == nil || grant.ArtifactUID == "" || next.Spec.Source.GrantUID == next.Status.LastGrantUID {
 		return nil, 0
 	}
 	row := cacheRow(next, grant.ContentUID)
-	if row != nil && (row.State != snapshotv1alpha1.NodeCacheCopyPending || now.Before(cacheRetryAt(row))) {
-		return nil, 0
-	}
-	if row == nil && len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+	if row == nil || row.State != snapshotv1alpha1.NodeCacheCopyPending {
 		return nil, 0
 	}
 	for i := range next.Status.Snapshots {
@@ -74,44 +56,29 @@ func (c *Controller) fillCandidate(next *snapshotv1alpha1.SnapshotNodeCache, now
 		}
 	}
 	free, err := cacheFreeBytes(next, c.maxSize)
-	if err != nil || free == 0 && row == nil {
-		// At capacity, discovery may still recover an existing copy.
+	if err != nil {
 		return nil, 0
 	}
 	return grant, free
 }
 
-// Only a removal in another directory can overlap a new fill.
-func canFillAlongside(grant *snapshotv1alpha1.NodeCacheSnapshot, local *operation, removal *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
-	if local != nil {
-		if local.kind != opRemove {
-			return false
-		}
-		removal = &local.row
-	}
-	return removal == nil || cacheRowArtifactUID(removal) != grant.ArtifactUID
-}
-
 // Record Filling before starting the worker.
-func (c *Controller) onFillGranted(next *snapshotv1alpha1.SnapshotNodeCache, uid string, free uint64) *operation {
-	grant := cacheGrant(next)
-	if grant == nil || grant.ContentUID != uid {
-		return nil
-	}
-	row := cacheRow(next, uid)
+func (c *Controller) onFillGranted(next *snapshotv1alpha1.SnapshotNodeCache, grant *snapshotv1alpha1.NodeCacheSnapshot, free uint64) *operation {
+	row := cacheRow(next, grant.ContentUID)
+	next.Status.LastGrantUID = next.Spec.Source.GrantUID
 	if free == 0 {
 		// A size refusal does not consume an attempt.
 		setRow(next, *refusedRow(*grant, row))
 		return nil
 	}
-	delete(c.retries, grant.ContentUID)
+	delete(c.failures, grant.ContentUID)
 	checked := checkedPending(row) && row.ArtifactUID == grant.ArtifactUID
 	started := cachePending(*grant, row)
 	started.State = snapshotv1alpha1.NodeCacheCopyFilling
 	started.ArtifactUID = grant.ArtifactUID
 	setRow(next, *started)
 	return &operation{
-		kind: opFill, snapshot: *grant.DeepCopy(),
+		kind: opFill, grantUID: next.Status.LastGrantUID, snapshot: *grant.DeepCopy(),
 		free: free, transactionID: uuid.NewString(),
 		destinationChecked: checked,
 	}
@@ -119,23 +86,22 @@ func (c *Controller) onFillGranted(next *snapshotv1alpha1.SnapshotNodeCache, uid
 
 func (c *Controller) onFillFinished(next *snapshotv1alpha1.SnapshotNodeCache, result *outcome) {
 	op := result.op
-	if c.superseded(op) {
-		return
-	}
-	row := op.fillingRow(next)
+	row := fillingRow(next, op.snapshot.ContentUID, op.snapshot.ArtifactUID, op.grantUID)
 	if row == nil {
 		return
 	}
 	switch {
 	case result.fill == fillPublished:
-		// A copy that is no longer selected is removed on the next pass.
-		setRow(next, readyRow(*row, op.snapshot.ArtifactUID, result.size))
-		recheckSharedCopies(next, op.snapshot.ArtifactUID)
+		*row = readyRow(*row, cacheRowArtifactUID(row), result.size)
 	case cacheSelection(next, op.snapshot.ContentUID) == nil:
 		dropRow(next, row.ContentUID)
-	case result.fill == fillCancelled || !cacheGrantMatches(next, op.snapshot):
-		// Cancellation costs no attempt.
-		setRow(next, *cachePending(op.snapshot, row))
+	case result.fill == fillCancelled || !op.matchesGrant(next):
+		pending := cachePending(op.snapshot, row)
+		// An unstarted fill has not changed the previously checked directory.
+		if op.startedAt.IsZero() && op.destinationChecked {
+			pending.ArtifactUID = op.snapshot.ArtifactUID
+		}
+		setRow(next, *pending)
 	case errors.Is(result.err, errCacheSizeLimit):
 		if free, err := cacheFreeBytes(next, c.maxSize); err == nil && free > op.free {
 			// A removal freed room during the fill. The copy can fit now.
@@ -148,22 +114,22 @@ func (c *Controller) onFillFinished(next *snapshotv1alpha1.SnapshotNodeCache, re
 	}
 }
 
-// A fill can publish before the agent loses its reply or sees a withdrawal.
 func (target inspection) recoverFill(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv1alpha1.NodeCacheSnapshotStatus,
 	selected *snapshotv1alpha1.NodeCacheSnapshot, found finding, now time.Time,
 ) {
 	switch {
 	case found.State == CopyPresent:
-		setRow(next, readyRow(*row, found.artifactUID, found.Size))
-		recheckSharedCopies(next, found.artifactUID)
+		*row = readyRow(*row, cacheRowArtifactUID(row), found.Size)
 	case selected == nil:
 		dropRow(next, row.ContentUID)
-	case target.withdrawn && found.State == CopyAbsent:
-		setRow(next, *cachePending(*selected, row))
 	case found.State == CopyBlocked:
 		setRow(next, *failedRow(*selected, row, errCacheInvalidCopy, now))
-	default:
+	case target.commitFailure == nil:
 		setRow(next, *failedRow(*selected, row, errCacheInterrupted, now))
+	case errors.Is(target.commitFailure.err, errCacheWithdrawn) || !cacheGrantMatches(next, *selected) || next.Spec.Source.GrantUID != target.commitFailure.grantUID:
+		setRow(next, *cachePending(*selected, row))
+	default:
+		setRow(next, *failedRow(*selected, row, target.commitFailure.err, target.commitFailure.at))
 	}
 }
 
@@ -188,11 +154,11 @@ func (c *Controller) watchFill(ctx context.Context, op *operation, deadline time
 	}
 }
 
-// runFill owns the attempt deadline, including source resolution and pending cleanup.
+// runFill owns the attempt deadline, including source resolution.
 func (c *Controller) runFill(ctx context.Context, op *operation) outcome {
 	logger := log.FromContext(ctx).WithValues("contentUID", op.snapshot.ContentUID, "transactionID", op.transactionID)
 	logger.Info("Node cache fill started", "freeBytes", op.free)
-	deadline := c.clock.Now().Add(c.attemptTimeout)
+	deadline := op.startedAt.Add(c.attemptTimeout)
 	if earlier, ok := ctx.Deadline(); ok && earlier.Before(deadline) {
 		deadline = earlier
 	}
@@ -207,9 +173,6 @@ func (c *Controller) runFill(ctx context.Context, op *operation) outcome {
 	case fillFailed:
 		logger.Error(result.err, "Node cache fill ended")
 	case fillUncertain:
-		if errors.Is(context.Cause(ctx), errCacheWithdrawn) {
-			result.err = errCacheWithdrawn
-		}
 		logger.Info("Node cache fill needs recovery")
 	}
 	return result
@@ -221,16 +184,23 @@ func (c *Controller) transferCopy(ctx context.Context, op *operation, deadline t
 		return failedFill(ctx, expired)
 	}
 	if err != nil {
-		return c.requestFailure(ctx, op, request, err)
+		return failedFill(ctx, err)
 	}
 	request.Lifetime = deadline.Sub(c.clock.Now())
 	if request.Lifetime <= 0 {
 		return failedFill(ctx, context.DeadlineExceeded)
 	}
 	size, err := c.broker.Stage(ctx, request)
-	if err == nil {
-		err = c.checkCapacity(op, size)
+	if err != nil {
+		// These Stage replies rule out an active transfer. A lost reply does not.
+		rejected := errors.Is(err, errCacheSizeLimit) || errors.Is(err, errCacheDiskFull) || errors.Is(err, errCacheCopyExists)
+		result := c.abort(ctx, op, err, false)
+		if rejected {
+			result.abortFailed = false
+		}
+		return result
 	}
+	err = c.checkCapacity(op, size)
 	if err == nil {
 		_, err = c.checkDeadline(ctx, op, deadline)
 	}
@@ -241,23 +211,7 @@ func (c *Controller) transferCopy(ctx context.Context, op *operation, deadline t
 			return outcome{fill: fillPublished, size: size}
 		}
 	}
-	return c.abort(ctx, op, err, commitAttempted, deadline)
-}
-
-// A failed source lookup can hide a complete copy that Stage never had a chance to find.
-func (c *Controller) requestFailure(ctx context.Context, op *operation, request FillRequest, err error) outcome {
-	if op.destinationChecked || len(request.Containers) == 0 && !errors.Is(err, errContentRead) {
-		return failedFill(ctx, err)
-	}
-	found := c.inspectCopy(ctx, op.snapshot.ArtifactUID)
-	if found.State != CopyPresent {
-		return failedFill(ctx, err)
-	}
-	// Confirm the selection still names this artifact when the API answers.
-	if len(request.Containers) == 0 {
-		return outcome{fill: fillUncertain}
-	}
-	return outcome{fill: fillPublished, size: found.Size}
+	return c.abort(ctx, op, err, commitAttempted)
 }
 
 // Contact loss takes precedence when both deadlines expire together.
@@ -283,70 +237,37 @@ func failedFill(ctx context.Context, err error) outcome {
 	return outcome{fill: fillFailed, err: cacheSafeFailure(err)}
 }
 
-// Only a lost Commit can leave a new publication behind. A conflict can reveal an older copy.
-func (c *Controller) abort(ctx context.Context, op *operation, err error, commitAttempted bool, deadline time.Time) outcome {
+// Only a lost Commit can leave a new publication behind. An existing destination can reveal an older copy.
+func (c *Controller) abort(ctx context.Context, op *operation, err error, commitAttempted bool) outcome {
 	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheBrokerCallTimeout)
 	defer cancel()
-	conflict := errors.Is(err, errCacheConflict)
-	if abortErr := c.broker.Abort(abortCtx, op.transactionID); abortErr != nil {
+	abortErr := c.broker.Abort(abortCtx, op.transactionID)
+	if abortErr != nil {
 		logCacheBackendFailure(ctx, "Node cache abort failed", abortErr, "contentUID", op.snapshot.ContentUID)
-		if commitAttempted || conflict {
-			return outcome{fill: fillUncertain, abortFailed: true}
-		}
-		result := failedFill(ctx, err)
-		result.abortFailed = true
-		return result
 	}
-
-	if !commitAttempted && !conflict {
-		sourceFailed := !op.destinationChecked && (errors.Is(err, errCacheStorageRead) || errors.Is(err, errCacheLegacy))
-		if ctx.Err() != nil || (!errors.Is(err, errCacheUnavailable) && !sourceFailed) {
-			return failedFill(ctx, err)
-		}
+	// A released transaction says nothing about publication. Reconcile the
+	// Filling row through the same inspection used after an agent restart.
+	if commitAttempted {
+		return outcome{fill: fillUncertain, err: cacheSafeFailure(cmp.Or(context.Cause(ctx), err)), abortFailed: abortErr != nil}
 	}
-	found := c.inspectCopy(abortCtx, op.snapshot.ArtifactUID)
-	if !commitAttempted && found.State == CopyRemoving {
-		found = c.waitForRemoval(ctx, op, deadline)
-	}
-	switch {
-	case found.State == CopyPresent:
-		return outcome{fill: fillPublished, size: found.Size}
-	case commitAttempted && found.State.unresolved():
-		return outcome{fill: fillUncertain}
-	case found.State == CopyBlocked || found.State == CopyUnreadable:
-		err = errCacheInvalidCopy
-	}
-	return failedFill(ctx, err)
-}
-
-// Only an explicit pending deletion can delay a refused Stage. Keep the original deadline.
-func (c *Controller) waitForRemoval(ctx context.Context, op *operation, deadline time.Time) finding {
-	for {
-		left, err := c.checkDeadline(ctx, op, deadline)
-		if err != nil {
-			return finding{err: err}
-		}
-		timer := c.clock.NewTimer(min(left, cacheProbeRetryInterval))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return finding{err: context.Cause(ctx)}
-		case <-timer.C():
-		}
-		if _, err := c.checkDeadline(ctx, op, deadline); err != nil {
-			return finding{err: err}
-		}
-		found := c.inspectCopy(ctx, op.snapshot.ArtifactUID)
-		if found.State != CopyRemoving {
-			return found
+	if errors.Is(err, errCacheCopyExists) {
+		found := c.inspectCopy(abortCtx, op.snapshot.ContentUID)
+		switch found.State {
+		case CopyPresent:
+			return outcome{fill: fillPublished, size: found.Size}
+		case CopyBlocked, CopyUnreadable:
+			err = errCacheInvalidCopy
 		}
 	}
+	result := failedFill(ctx, err)
+	result.abortFailed = abortErr != nil
+	return result
 }
 
 // Use the last acknowledged sizes. Commit never reads the grant from the API.
 func (c *Controller) checkCapacity(op *operation, size uint64) error {
 	obj := c.view.object.Load()
-	if obj == nil || obj.UID != op.cacheUID || !cacheGrantMatches(obj, op.snapshot) {
+	if obj == nil || obj.UID != op.cacheUID || !op.matchesGrant(obj) {
 		op.cancel(errCacheWithdrawn)
 		return errCacheWithdrawn
 	}
@@ -362,21 +283,36 @@ func (c *Controller) checkCapacity(op *operation, size uint64) error {
 
 // fillRequest reads the content of the copy and names its artifacts.
 func (c *Controller) fillRequest(ctx context.Context, op *operation) (FillRequest, error) {
-	request := FillRequest{TransactionID: op.transactionID, ArtifactUID: op.snapshot.ArtifactUID, FreeBytes: op.free}
-	content := &snapshotv1alpha1.PodSnapshotContent{}
-	readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
-	defer cancel()
-	if err := c.client.Get(readCtx, client.ObjectKey{Name: op.snapshot.ContentName}, content); err != nil {
-		return request, errContentRead
+	request := FillRequest{TransactionID: op.transactionID, ContentUID: op.snapshot.ContentUID, ArtifactUID: op.snapshot.ArtifactUID, FreeBytes: op.free}
+	content, err := c.readContent(ctx, op.snapshot.ContentName)
+	if err != nil {
+		return request, errCacheUnavailable
 	}
 	if string(content.UID) != op.snapshot.ContentUID || !content.DeletionTimestamp.IsZero() || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content) {
 		return request, errCacheUnavailable
 	}
-	artifactUID, containers, err := cacheContentIdentity(content)
+	artifactUID, importedContainer, err := cacheContentIdentity(content)
 	if err != nil || artifactUID != op.snapshot.ArtifactUID {
 		return request, errCacheUnavailable
 	}
-	request.Containers = append([]string(nil), containers...)
+	var containers []string
+	if content.IsImported() {
+		containers = []string{importedContainer}
+	} else {
+		containers = content.Spec.Source.PodRef.Containers
+	}
+	if len(containers) == 0 {
+		return request, errCacheInvalidCopy
+	}
+	seen := make(map[string]bool, len(containers))
+	request.Sources = make([]snapshotv1alpha1.PublishedContainerArtifact, len(containers))
+	for i, name := range containers {
+		if artifact.ValidatePathElement("container", name) != nil || seen[name] {
+			return request, errCacheInvalidCopy
+		}
+		seen[name] = true
+		request.Sources[i].ContainerName = name
+	}
 	if content.Spec.Storage == nil {
 		// Content without a store binding is in the default PVC store.
 		if content.Status.Storage != nil || content.IsImported() {
@@ -402,15 +338,15 @@ func fillPublications(content *snapshotv1alpha1.PodSnapshotContent, request *Fil
 		}
 		publications[published.ContainerName] = published
 	}
-	if len(publications) != len(request.Containers) {
+	if len(publications) != len(request.Sources) {
 		return errCacheUnavailable
 	}
-	for _, container := range request.Containers {
-		published, ok := publications[container]
-		if !ok || coordination.ValidateBinding(content.Spec.Storage.StoreID, request.ArtifactUID, container) != nil {
+	for i, source := range request.Sources {
+		published, ok := publications[source.ContainerName]
+		if !ok || coordination.ValidateBinding(content.Spec.Storage.StoreID, request.ArtifactUID, source.ContainerName) != nil {
 			return errCacheUnavailable
 		}
-		request.Publications = append(request.Publications, published)
+		request.Sources[i] = published
 	}
 	request.Binding = content.Spec.Storage.DeepCopy()
 	return nil

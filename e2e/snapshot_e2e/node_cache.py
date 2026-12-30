@@ -79,6 +79,9 @@ def check_accounting(obj: dict, limit: str) -> None:
 
 
 def check_identity(row: dict, expected: str) -> None:
+    if row["state"] == "Removing" and not row.get("artifactUID"):
+        # Withdrawal can find a managed copy after the source lookup failed.
+        return
     if row["state"] in {"Filling", "Ready", "Removing"} or row.get("reason") == "Missing":
         assert row.get("artifactUID") == expected, (row, expected)
     elif row["state"] == "Pending" and row.get("artifactUID"):
@@ -393,14 +396,14 @@ class ManagedCache:
             binding = api.get_namespaced_custom_object(snap.GROUP, snap.VERSION, namespace, snap.PODSNAPSHOTS, snapshot, _request_timeout=k8s.api_timeout(deadline))
             content = api.get_cluster_custom_object(snap.GROUP, snap.VERSION, snap.PODSNAPSHOTCONTENTS, binding["status"]["boundSnapshotContentName"], _request_timeout=k8s.api_timeout(deadline))
             uid = content["metadata"]["uid"]
-            physical = uid
+            source_uid = uid
             if not content["spec"].get("source"):
                 handle = content["status"]["storage"]["artifacts"][0]["artifactHandle"].split("/")
                 assert len(handle) == 4 and handle[0] == "artifacts" and handle[2] == "containers"
-                physical = handle[1]
-            assert re.fullmatch(r"[A-Za-z0-9_.-]{1,36}", physical) and physical not in {".", ".."}
-            self.copies[uid] = physical
-            self.artifacts.add(physical)
+                source_uid = handle[1]
+            assert re.fullmatch(r"[A-Za-z0-9_.-]{1,36}", uid) and uid not in {".", ".."}
+            self.copies[uid] = source_uid
+            self.artifacts.add(uid)
         self.policies.add(name)  # Register before the create, including uncertain replies.
         body = {"apiVersion": f"{snap.GROUP}/{snap.VERSION}", "kind": "SnapshotCachePolicy",
                 "metadata": {"name": name, "labels": self.run.labels}, "spec": {"nodeSelector": {self.label: "true"},
@@ -443,7 +446,7 @@ class ManagedCache:
             row = row_for(obj, uid)
             if row and row.get("state") == state and (reason is None or row.get("reason") == reason):
                 assert row.get("lastTransitionTime"), row
-                # policy() derives the expected directory from the content before selection.
+                # policy() derives the expected source UID from the content before selection.
                 expected = self.copies[uid]
                 entry = selection(obj, uid)
                 if entry is not None:
@@ -499,11 +502,11 @@ class ManagedCache:
         )
 
     def publication(
-        self, node: str, physical_uid: str, *, present: bool, deadline: float | None = None
+        self, node: str, content_uid: str, *, present: bool, deadline: float | None = None
     ) -> None:
-        assert physical_uid in self.artifacts
-        root = shlex.quote(f"/local/artifacts/{physical_uid}")
-        detached = shlex.quote(f"/local/.delete/{physical_uid}")
+        assert content_uid in self.artifacts
+        root = shlex.quote(f"/local/artifacts/{content_uid}")
+        detached = shlex.quote(f"/local/.delete/{content_uid}")
         if present:
             self.script(node, f"test -d {root}; test ! -L {root}; test -f {root}/.snapshot-managed",
                         deadline=deadline)
@@ -512,10 +515,10 @@ class ManagedCache:
         self.script(node, f"""
             for i in {{1..120}}; do
                 if [ ! -e {root} ] && [ ! -L {root} ] && [ ! -e {detached} ] && [ ! -L {detached} ] &&
-                   ! compgen -G '/local/.fill/{physical_uid}.*' >/dev/null; then exit 0; fi
+                   ! compgen -G '/local/.fill/{content_uid}.*' >/dev/null; then exit 0; fi
                 sleep 1
             done
-            ls -ld {root} {detached} /local/.fill/{physical_uid}.* 2>/dev/null || true
+            ls -ld {root} {detached} /local/.fill/{content_uid}.* 2>/dev/null || true
             exit 1
         """)
 
@@ -600,12 +603,17 @@ class GrantEvidence:
     source: str | None = None
     waiting: bool = False
     waited: bool = False
-    admitted: bool = False
+    attempts: tuple[str, ...] = ()
+    released_failure: str | None = None
     ready: bool = False
     failed: bool = False
     released: bool = False
     gone: bool = False
     policies: tuple[str, ...] = ()
+
+    @property
+    def admitted(self) -> bool:
+        return bool(self.attempts)
 
 
 class GrantWatch:
@@ -654,6 +662,7 @@ class GrantWatch:
     def _observe(self, evidence: GrantEvidence, obj: dict) -> None:
         source = obj.get("spec", {}).get("source")
         if source:
+            assert source.get("grantUID"), source
             assert source["from"] == "Store" and selected(obj, source["contentUID"]), source
             assert datetime.fromisoformat(source["grantedAt"].replace("Z", "+00:00")).tzinfo, source
         entry = selection(obj, self.uid)
@@ -666,10 +675,19 @@ class GrantWatch:
         evidence.source = source["contentUID"] if source else None
         evidence.policies = tuple(entry["policies"]) if entry else ()
         evidence.waiting = bool(entry and not source and state in {None, "Pending"})
-        evidence.admitted |= state == "Filling" and evidence.source == self.uid
+        claimed = obj.get("status", {}).get("lastGrantUID")
+        if state == "Filling" and evidence.source == self.uid:
+            assert claimed == source["grantUID"], (claimed, source)
+            assert claimed != evidence.released_failure, f"reused failed grant {claimed}"
+            if not evidence.attempts or evidence.attempts[-1] != claimed:
+                evidence.attempts += (claimed,)
+        if state == "Pending" and row.get("attempts") and not source and evidence.admitted:
+            assert claimed == evidence.attempts[-1], (claimed, evidence)
+            evidence.released_failure = claimed
         evidence.ready |= state == "Ready"
         evidence.failed |= state == "Failed" or bool(row.get("attempts"))
-        evidence.released = bool(evidence.admitted and entry and state == "Ready" and not source)
+        evidence.released = bool(evidence.admitted and claimed == evidence.attempts[-1]
+                                 and entry and state == "Ready" and not source)
         if self.forbid_ready:
             assert state != "Ready", f"manual copy adopted: {row}"
         if state == "Removing":

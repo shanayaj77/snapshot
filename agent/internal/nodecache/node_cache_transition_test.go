@@ -137,7 +137,7 @@ func TestCacheFillingConfirmationPrecedesTimeoutAndStage(t *testing.T) {
 	assert.Nil(t, row.LastFailureTime)
 }
 
-func TestCacheImportedPublicationRecoveryUsesDurablePhysicalUID(t *testing.T) {
+func TestCacheImportedPublicationRecoveryUsesLocalContentUID(t *testing.T) {
 	obj, content := cacheFixture(true)
 	content.Spec.Source = nil
 	content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/physical-uid/containers/main"
@@ -170,8 +170,9 @@ func TestCacheImportedPublicationRecoveryUsesDurablePhysicalUID(t *testing.T) {
 	require.Equal(t, "physical-uid", cacheRow(live, "content-uid").ArtifactUID)
 	stage := h.call("stage")
 	assert.Equal(t, "physical-uid", stage.request.ArtifactUID)
-	writeManagedCopy(t, h.broker.basePath, "physical-uid", "physical-uid", "main")
-	unrelated := filepath.Join(h.broker.basePath, "artifacts", "content-uid")
+	assert.Equal(t, "content-uid", stage.request.ContentUID)
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "physical-uid", "main")
+	unrelated := filepath.Join(h.broker.basePath, "artifacts", "physical-uid")
 	require.NoError(t, os.MkdirAll(unrelated, 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(unrelated, "unrelated"), []byte("leave in place"), 0600))
 	once.Do(func() { close(release) })
@@ -199,10 +200,10 @@ func TestCacheImportedPublicationRecoveryUsesDurablePhysicalUID(t *testing.T) {
 	}})
 	next.broker.basePath = h.broker.basePath
 	next.broker.delete = func(_ context.Context, uid string) error {
-		if uid != "physical-uid" {
+		if uid != "content-uid" {
 			return errors.New("refusing to delete another physical identity")
 		}
-		return os.RemoveAll(filepath.Join(next.broker.basePath, "artifacts", "physical-uid"))
+		return os.RemoveAll(filepath.Join(next.broker.basePath, "artifacts", "content-uid"))
 	}
 	next.start()
 	select {
@@ -212,10 +213,10 @@ func TestCacheImportedPublicationRecoveryUsesDurablePhysicalUID(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("durable imported publication was not recovered")
 	}
-	assert.Equal(t, "physical-uid", next.call("delete").uid)
+	assert.Equal(t, "content-uid", next.call("delete").uid)
 	removed := next.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
 	assert.True(t, removed.Status.Used.IsZero())
-	require.NoDirExists(t, filepath.Join(next.broker.basePath, "artifacts", "physical-uid"))
+	require.NoDirExists(t, filepath.Join(next.broker.basePath, "artifacts", "content-uid"))
 	assert.NotContains(t, cacheOperations(next.broker), "stage")
 	data, err := os.ReadFile(filepath.Join(unrelated, "unrelated"))
 	require.NoError(t, err)
@@ -247,7 +248,7 @@ func TestCacheImportCannotStageBeforeIdentityWrite(t *testing.T) {
 	}
 	h.stop()
 	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
-	_, err := os.Stat(filepath.Join(h.broker.basePath, "artifacts", "physical-uid"))
+	_, err := os.Stat(filepath.Join(h.broker.basePath, "artifacts", "content-uid"))
 	assert.True(t, os.IsNotExist(err))
 }
 
@@ -308,7 +309,7 @@ func TestCacheImportDefersManifestValidationToRestore(t *testing.T) {
 	content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/physical-uid/containers/main"
 	obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	path := writeManagedCopy(t, h.broker.basePath, "physical-uid", "other-owner", "main")
+	path := writeManagedCopy(t, h.broker.basePath, "content-uid", "other-owner", "main")
 	h.start()
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 	assert.Positive(t, ready.Status.Used.Value())

@@ -24,6 +24,52 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
+func TestCacheDiscoveryRetriesWhileStoreSyncs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		other := obj.Spec.Snapshots[0]
+		other.ContentName, other.ContentUID, other.ArtifactUID = "other", "other", "other"
+		obj.Spec.Snapshots = append(obj.Spec.Snapshots, other)
+		var reads int
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, dst client.Object, opts ...client.GetOption) error {
+			if _, ok := dst.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == other.ContentName {
+				reads++
+				if reads == 1 {
+					return errors.New("temporary content read failure")
+				}
+			}
+			return cl.Get(ctx, key, dst, opts...)
+		}})
+		local := content.DeepCopy()
+		local.Name, local.UID, local.ResourceVersion = other.ContentName, ktypes.UID(other.ContentUID), ""
+		require.NoError(t, h.client.Create(h.queryContext, local))
+		writeManagedCopy(t, h.broker.basePath, other.ArtifactUID, other.ArtifactUID, "main")
+		h.broker.storeUnavailable = true
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		require.Equal(t, 1, reads)
+		h.clock.Step(time.Minute - time.Second)
+		synctest.Wait()
+		require.Equal(t, 1, reads)
+		h.clock.Step(time.Second)
+		synctest.Wait()
+		require.Equal(t, 2, reads)
+		live := readNodeCache(t, h)
+		ready := cacheRow(live, other.ContentUID)
+		require.NotNil(t, ready)
+		require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, ready.State)
+		require.Positive(t, ready.Size.Value())
+		require.Zero(t, cacheRow(live, "content-uid").Attempts)
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+
+		h.broker.storeUnavailable = false
+		h.clock.Step(time.Minute)
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
+	})
+}
+
 func TestCacheInspectionFailureDoesNotStarveGrantedUID(t *testing.T) {
 	for _, kind := range []string{"dangling root", "transient metadata"} {
 		t.Run(kind, func(t *testing.T) {
@@ -80,7 +126,7 @@ func TestCacheInspectionFailureDoesNotStarveGrantedUID(t *testing.T) {
 				if kind == "transient metadata" {
 					assert.Equal(t, int32(1), badReads.Load())
 					allow.Store(true)
-					h.clock.Step(5 * time.Second)
+					h.clock.Step(time.Minute)
 					synctest.Wait()
 					adopted := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
 						r := cacheRow(o, "bad")
@@ -165,7 +211,7 @@ func TestCacheSlowInspectionsDoNotStarveGrantedUID(t *testing.T) {
 		t.Fatal("grant did not reach Stage")
 	}
 	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
-	h.tick(5 * time.Second)
+	h.tick(time.Minute)
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
 		for _, uid := range []string{"content-uid", "slow-one", "slow-two"} {
 			r := cacheRow(o, uid)
@@ -182,9 +228,8 @@ func addNamedInspectionWitness(t *testing.T, h *cacheHarness, name string) {
 	t.Helper()
 	_, content := cacheFixture(false)
 	// Trigger the metadata read without adding a Ready row to the accounting.
-	content.Spec.Source.PodRef.Containers = nil
 	content.Name = name
-	content.UID = ktypes.UID(name)
+	content.UID = ktypes.UID(name + "-content")
 	require.NoError(t, h.client.Create(context.Background(), content))
 	writeManagedCopy(t, h.broker.basePath, name, name, "witness")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
@@ -231,7 +276,7 @@ func TestCacheDiscoveryRetriesInconclusiveIdentity(t *testing.T) {
 	}
 	assert.Equal(t, int32(1), reads.Load())
 	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
-	h.tick(5*time.Second - time.Nanosecond)
+	h.tick(time.Minute - time.Nanosecond)
 	addNamedInspectionWitness(t, h, "own-witness-two")
 	select {
 	case <-witness:
@@ -264,7 +309,7 @@ func TestCacheGrantReusesDiscoveryAcrossStoreRetry(t *testing.T) {
 		require.Equal(t, []string{"content-uid"}, h.broker.inspected())
 		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, 0) })
 		synctest.Wait()
-		h.tick(time.Minute)
+		h.grant(0)
 		h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 		h.tick(5 * time.Minute)
 		synctest.Wait()
@@ -283,7 +328,7 @@ func TestCacheStaleGrantProbeRechecksPlacedCopy(t *testing.T) {
 					if kind == "detached" {
 						return 0, errCacheUnavailable
 					}
-					return 0, errCacheConflict
+					return 0, errCacheCopyExists
 				}
 				h.start()
 				h.call("clean")
@@ -312,13 +357,6 @@ func TestCacheStaleGrantProbeRechecksPlacedCopy(t *testing.T) {
 				case "managed", "mismatched manifest":
 					require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, row.State)
 					require.Positive(t, live.Status.Used.Value())
-				case "detached":
-					require.Equal(t, snapshotv1alpha1.NodeCacheCopyFilling, row.State)
-					require.Zero(t, row.Attempts)
-					require.NoError(t, os.Remove(filepath.Join(h.broker.basePath, ".delete", "content-uid")))
-					h.tick(5 * time.Second)
-					h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
-					require.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
 				default:
 					require.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, row.State)
 					require.EqualValues(t, 1, row.Attempts)
@@ -342,12 +380,12 @@ func TestCacheDiscoveryFollowsSelectionIdentity(t *testing.T) {
 		writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = obj.Spec.Snapshots })
 		h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
-		require.Equal(t, []string{"content-uid", "other", "content-uid"}, h.broker.inspected())
+		require.Equal(t, []string{"content-uid", "content-uid", "content-uid"}, h.broker.inspected())
 		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 	})
 }
 
-func TestCachePublicationInvalidatesSharedAbsence(t *testing.T) {
+func TestCachePublicationLeavesOtherImportPending(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(true)
 		alias := obj.Spec.Snapshots[0]
@@ -374,7 +412,7 @@ func TestCachePublicationInvalidatesSharedAbsence(t *testing.T) {
 		}
 		h.start()
 		h.call("commit")
-		require.Equal(t, []string{"content-uid"}, h.broker.inspected())
+		require.Equal(t, []string{"content-uid", "alias-uid"}, h.broker.inspected())
 		writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 		once.Do(func() { close(release) })
 		synctest.Wait()
@@ -382,7 +420,7 @@ func TestCachePublicationInvalidatesSharedAbsence(t *testing.T) {
 		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, live))
 		row := cacheRow(live, alias.ContentUID)
 		require.NotNil(t, row)
-		require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, row.State)
+		require.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, row.State)
 		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
 	})
 }
@@ -461,7 +499,7 @@ func TestCacheInspectionDistinguishesVanishedRootFromMissingChild(t *testing.T) 
 				return CopyStatus{}, errCacheInvalidCopy
 			}
 			if !absent {
-				h.broker.stage = func(context.Context, FillRequest) (uint64, error) { return 0, errCacheConflict }
+				h.broker.stage = func(context.Context, FillRequest) (uint64, error) { return 0, errCacheCopyExists }
 			}
 			h.start()
 			if absent {
@@ -505,7 +543,7 @@ func TestCacheGrantedDiscoveryAtCapacity(t *testing.T) {
 					require.Nil(t, cacheRow(after, "content-uid"))
 					require.Equal(t, before.Status.UpdatedAt, after.Status.UpdatedAt)
 					restore()
-					h.clock.Step(5 * time.Second)
+					h.clock.Step(time.Minute)
 					synctest.Wait()
 				}
 				live := readNodeCache(t, h)

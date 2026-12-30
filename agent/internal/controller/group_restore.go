@@ -754,6 +754,7 @@ func (w *groupRestorer) runGroupRestore(ctx context.Context, target destination,
 	req := executor.RestoreRequest{
 		ContentUID:                  artifact.ContentUID,
 		BasePath:                    artifact.BasePath,
+		CacheContentUID:             artifact.CacheContentUID,
 		ContainerID:                 containerID,
 		StartedAt:                   time.Now(),
 		PodName:                     pod.Name,

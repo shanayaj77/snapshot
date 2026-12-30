@@ -15,7 +15,7 @@ import (
 // Access supplies the current managed view and accepts observations of missing copies.
 type Access interface {
 	Lookup(contentUID string) Decision
-	ReportMissing(observed Decision, container string)
+	ReportMissing(observed Decision)
 }
 
 // Decision is an immutable, comparable observation of one managed copy.
@@ -31,10 +31,10 @@ func ForRestore(log logr.Logger, podKey, basePath, contentUID, artifactUID, cont
 	if basePath == "" {
 		return nil, ""
 	}
-	read := Read
+	var copy Copy
+	var err error
 	var decision Decision
 	if access != nil {
-		read = readManaged
 		decision = access.Lookup(contentUID)
 		if decision.Removing {
 			return nil, "the copy on this node is being removed"
@@ -42,8 +42,10 @@ func ForRestore(log logr.Logger, podKey, basePath, contentUID, artifactUID, cont
 		if !decision.Ready || decision.ContentUID != contentUID || decision.ArtifactUID != artifactUID {
 			return nil, "this node holds no copy"
 		}
+		copy, err = readManaged(basePath, contentUID, artifactUID, container)
+	} else {
+		copy, err = Read(basePath, artifactUID, container)
 	}
-	copy, err := read(basePath, artifactUID, container)
 	if err == nil {
 		return &copy, ""
 	}
@@ -57,7 +59,7 @@ func ForRestore(log logr.Logger, podKey, basePath, contentUID, artifactUID, cont
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		if access != nil {
-			access.ReportMissing(decision, container)
+			access.ReportMissing(decision)
 		}
 		return nil, "this node holds no copy"
 	}

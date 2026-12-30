@@ -360,11 +360,11 @@ jobs:
         run: |
           set -euo pipefail
           # Every selected case must run; a skip must fail the job.
-          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore,test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows,test_the_last_policy_removes_an_s3_node_cache_copy,test_an_imported_s3_snapshot_is_cached_in_its_original_directory,test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed" \
+          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore,test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows,test_the_last_policy_removes_an_s3_node_cache_copy,test_imported_s3_snapshots_use_the_local_content_directory,test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed" \
             uv run --locked --project e2e pytest e2e/tests/test_snapshot_stores_s3.py \
             e2e/tests/test_shared_snapshot_import_s3.py \
             e2e/tests/test_node_cache_policy.py::test_the_last_policy_removes_an_s3_node_cache_copy \
-            e2e/tests/test_node_cache_policy.py::test_an_imported_s3_snapshot_is_cached_in_its_original_directory \
+            e2e/tests/test_node_cache_policy.py::test_imported_s3_snapshots_use_the_local_content_directory \
             e2e/tests/test_node_cache_policy.py::test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed \
             -vv -s --durations=0 \
             --junitxml="${RUNNER_TEMP}/s3-stores-e2e-junit.xml"
@@ -375,11 +375,11 @@ jobs:
         run: |
           set -euo pipefail
           # Every selected case must run; a skip must fail the job.
-          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore,test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows,test_the_last_policy_removes_an_s3_node_cache_copy,test_an_imported_s3_snapshot_is_cached_in_its_original_directory,test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed,test_an_s3_node_cache_copy_survives_disable_and_an_object_reset,test_a_deleted_s3_copy_is_missing_and_restores_read_the_store,test_an_s3_copy_withdrawn_during_its_fill_is_gone_after_an_agent_restart,test_a_manual_s3_copy_is_never_adopted_or_changed,test_an_s3_copy_over_the_size_limit_fails_and_the_other_copy_stays" \
+          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore,test_an_imported_s3_snapshot_restores_in_a_namespace_that_the_import_allows,test_the_last_policy_removes_an_s3_node_cache_copy,test_imported_s3_snapshots_use_the_local_content_directory,test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed,test_an_s3_node_cache_copy_survives_disable_and_an_object_reset,test_a_deleted_s3_copy_is_missing_and_restores_read_the_store,test_an_s3_copy_withdrawn_during_its_fill_is_gone_after_an_agent_restart,test_a_manual_s3_copy_is_never_adopted_or_changed,test_an_s3_copy_over_the_size_limit_fails_and_the_other_copy_stays" \
             uv run --locked --project e2e pytest e2e/tests/test_snapshot_stores_s3.py \
             e2e/tests/test_shared_snapshot_import_s3.py \
             e2e/tests/test_node_cache_policy.py::test_the_last_policy_removes_an_s3_node_cache_copy \
-            e2e/tests/test_node_cache_policy.py::test_an_imported_s3_snapshot_is_cached_in_its_original_directory \
+            e2e/tests/test_node_cache_policy.py::test_imported_s3_snapshots_use_the_local_content_directory \
             e2e/tests/test_node_cache_policy.py::test_an_s3_fill_and_a_store_restore_on_one_node_both_succeed \
             e2e/tests/test_node_cache_policy.py::test_an_s3_node_cache_copy_survives_disable_and_an_object_reset \
             e2e/tests/test_node_cache_policy.py::test_a_deleted_s3_copy_is_missing_and_restores_read_the_store \

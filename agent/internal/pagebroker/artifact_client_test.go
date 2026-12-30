@@ -170,8 +170,8 @@ func TestFillNodeCacheReturnsSize(t *testing.T) {
 				if request.GetTransactionId() != "fill" || !proto.Equal(request.GetFillNodeCache(), want) {
 					return fmt.Errorf("unexpected fill request: %v", request)
 				}
-				return sendResponse(connection, replyFor(request, &Response_FillNodeCacheComplete{
-					FillNodeCacheComplete: &FillNodeCacheComplete{SizeBytes: 32},
+				return sendResponse(connection, replyFor(request, &Response_NodeCacheFillStaged{
+					NodeCacheFillStaged: &NodeCacheFillStaged{SizeBytes: 32},
 				}))
 			})
 			size, err := client.FillNodeCache(t.Context(), "fill", "content-1", sources, 64, tc.timeout)
@@ -745,12 +745,23 @@ func TestNodeCacheInspectionStates(t *testing.T) {
 	}
 }
 
+func TestNodeCacheInspectionPreservesCorruptionFailure(t *testing.T) {
+	client := artifactTestServer(t, func(conn net.Conn, req *Request) error {
+		failure := &Failure{Code: Failure_ARTIFACT_CORRUPT.Enum(), Message: proto.String("invalid cache copy layout")}
+		return sendResponse(conn, replyFor(req, &Response_Failure{Failure: failure}))
+	})
+	result, err := client.InspectNodeCacheCopy(t.Context(), "uid")
+	var failure *FailureError
+	if result != nil || !errors.As(err, &failure) || failure.Code() != Failure_ARTIFACT_CORRUPT {
+		t.Fatalf("corrupt copy inspection returned %v, %v", result, err)
+	}
+}
+
 func TestNodeCacheInspectionRejectsUnexpectedDescriptor(t *testing.T) {
 	file, err := os.CreateTemp(t.TempDir(), "unexpected")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
 	client := artifactTestServer(t, func(conn net.Conn, req *Request) error {
 		msg, err := proto.Marshal(replyFor(req, &Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: &InspectNodeCacheCopyComplete{State: NodeCacheCopyState_MANAGED}}))
 		if err != nil {
@@ -759,7 +770,7 @@ func TestNodeCacheInspectionRejectsUnexpectedDescriptor(t *testing.T) {
 		return writeRequest(conn.(*net.UnixConn), msg, []*os.File{file})
 	})
 	if _, err = client.InspectNodeCacheCopy(t.Context(), "uid"); err == nil || !strings.Contains(err.Error(), "unexpected PageBroker response descriptors") {
-		t.Fatalf("expected descriptor rejection, got %v", err)
+		t.Errorf("expected descriptor rejection, got %v", err)
 	}
 	if err := file.Close(); err != nil {
 		t.Fatal(err)

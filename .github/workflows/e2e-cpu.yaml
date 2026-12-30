@@ -377,7 +377,7 @@ jobs:
           CGO_ENABLED: "0"
           SNAPSHOT_E2E_COORDINATOR_TEST: ${{ runner.temp }}/coordinator.test
           SNAPSHOT_E2E_PAUSE_CRIU: "true"
-          SNAPSHOT_E2E_REQUIRED_TESTS: test_pod_group_restores_on_swapped_nodes,test_pod_group_tcp,test_pod_group_coordinator_tokens,test_only_selected_nodes_hold_a_node_cache_copy,test_fills_on_two_nodes_stay_within_the_store_limit,test_a_copy_in_use_is_removed_only_after_its_restore_ends,test_a_copy_reselected_while_removing_is_removed_and_filled_again
+          SNAPSHOT_E2E_REQUIRED_TESTS: test_pod_group_restores_on_swapped_nodes,test_pod_group_tcp,test_pod_group_coordinator_tokens,test_only_selected_nodes_hold_a_node_cache_copy,test_fills_on_two_nodes_stay_within_the_store_limit,test_a_failed_fill_releases_the_slot_before_retry,test_a_copy_in_use_is_removed_only_after_its_restore_ends,test_a_copy_reselected_while_removing_is_removed_and_filled_again
         run: |
           set -euo pipefail
           go test -c -tags=snapshot_e2e -o "${SNAPSHOT_E2E_COORDINATOR_TEST}" ./coordinator

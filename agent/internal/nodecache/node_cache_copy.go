@@ -11,7 +11,6 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -51,12 +50,14 @@ func (state CopyState) unresolved() bool {
 // finding is what PageBroker reports for one copy.
 type finding struct {
 	CopyStatus
-	artifactUID string
-	err         error
+	err error
 }
 
 // inspectCopy asks about the physical directory. An error never proves absence.
 func (c *Controller) inspectCopy(ctx context.Context, uid string) finding {
+	if artifact.ValidatePathElement("local content UID", uid) != nil {
+		return finding{err: errCacheInvalidCopy}
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
 	defer cancel()
 	status, err := c.broker.Inspect(probeCtx, uid)
@@ -66,7 +67,7 @@ func (c *Controller) inspectCopy(ctx context.Context, uid string) finding {
 	if errors.Is(err, context.DeadlineExceeded) {
 		err = errInspectionTimeout
 	}
-	found := finding{artifactUID: uid}
+	var found finding
 	switch {
 	case errors.Is(err, errInspectionDenied):
 		found.State, found.err = CopyUnreadable, err
@@ -86,104 +87,74 @@ func (c *Controller) inspectCopy(ctx context.Context, uid string) finding {
 
 // inspect looks at one copy. It never changes the disk.
 func (c *Controller) inspect(ctx context.Context, target inspection) finding {
-	if target.purpose == verifyMissingContainer {
-		return c.inspectMissing(ctx, target)
-	}
-	// A row that holds a directory names it. Otherwise the selection does.
+	// Check source identity separately from the local directory name.
 	artifactUID := target.artifactUID
 	if artifactUID == "" && target.snapshot != nil {
 		artifactUID = target.snapshot.ArtifactUID
 	}
-	if artifactUID == "" || target.snapshot != nil && target.snapshot.ArtifactUID != artifactUID {
+	if target.snapshot != nil && (artifactUID == "" || target.snapshot.ArtifactUID != artifactUID) {
 		return finding{CopyStatus: CopyStatus{State: CopyUnknown}, err: errCacheInvalidCopy}
 	}
-	found := c.inspectCopy(ctx, artifactUID)
-	if found.State != CopyPresent {
+	found := c.inspectCopy(ctx, target.uid)
+	// A live fill already validated its source before Commit.
+	if found.State != CopyPresent || target.snapshot == nil || target.commitFailure != nil {
 		return found
 	}
-	if target.snapshot != nil {
-		uid, err := c.copyIdentity(ctx, *target.snapshot)
-		switch {
-		case errors.Is(err, errCacheInvalidCopy), err == nil && uid != artifactUID:
-			return finding{CopyStatus: CopyStatus{State: CopyBlocked}, artifactUID: artifactUID}
-		case err != nil && !(apierrors.IsNotFound(err) && target.artifactUID != ""):
-			return finding{CopyStatus: CopyStatus{State: CopyUnknown}, err: err}
+	content, err := c.readContent(ctx, target.snapshot.ContentName)
+	if err != nil && !errors.Is(err, errCacheInvalidCopy) {
+		return finding{err: err}
+	}
+	if err == nil && string(content.UID) == target.snapshot.ContentUID {
+		if uid, _, err := cacheContentIdentity(content); err == nil && uid == artifactUID {
+			return found
 		}
 	}
-	return found
+	return finding{CopyStatus: CopyStatus{State: CopyBlocked}}
 }
 
-// A status row and a selection must still refer to the same physical artifact.
-func (c *Controller) copyIdentity(ctx context.Context, s snapshotv1alpha1.NodeCacheSnapshot) (string, error) {
-	content := &snapshotv1alpha1.PodSnapshotContent{}
+func (c *Controller) readContent(ctx context.Context, name string) (*snapshotv1alpha1.PodSnapshotContent, error) {
 	readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
 	defer cancel()
-	if err := c.client.Get(readCtx, client.ObjectKey{Name: s.ContentName}, content); err != nil {
-		// A slow content read ends the batch just like a slow broker call.
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(readCtx.Err(), context.DeadlineExceeded) {
-			return "", errInspectionTimeout
-		}
-		return "", err
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	err := c.client.Get(readCtx, client.ObjectKey{Name: name}, content)
+	// A slow content read ends the batch just like a slow broker call.
+	if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(readCtx.Err(), context.DeadlineExceeded)) {
+		return nil, errInspectionTimeout
 	}
-	if string(content.UID) != s.ContentUID {
-		return "", errCacheInvalidCopy
-	}
-	uid, _, err := cacheContentIdentity(content)
-	return uid, err
+	return content, err
 }
 
-// cacheContentIdentity returns the UID of the directory of a content, and its
-// containers. For an imported content the UID is the one in its artifact handle.
-func cacheContentIdentity(content *snapshotv1alpha1.PodSnapshotContent) (string, []string, error) {
+// cacheContentIdentity returns the source UID and, for an import, the
+// container named by its artifact handle.
+func cacheContentIdentity(content *snapshotv1alpha1.PodSnapshotContent) (string, string, error) {
 	uid, importedContainer, err := localcopy.ArtifactIdentity(content)
 	if err != nil || len(uid) > snapshotv1alpha1.NodeCacheMaxArtifactUIDLength {
-		return "", nil, errCacheInvalidCopy
+		return "", "", errCacheInvalidCopy
 	}
 	if err := artifact.ValidatePathElement("artifact owner UID", uid); err != nil {
-		return "", nil, errCacheInvalidCopy
+		return "", "", errCacheInvalidCopy
 	}
-	var containers []string
-	if content.IsImported() {
-		containers = []string{importedContainer}
-	} else {
-		containers = content.Spec.Source.PodRef.Containers
-	}
-	if len(containers) == 0 {
-		return "", nil, errCacheInvalidCopy
-	}
-	seen := make(map[string]bool, len(containers))
-	for _, name := range containers {
-		if artifact.ValidatePathElement("container", name) != nil || seen[name] {
-			return "", nil, errCacheInvalidCopy
-		}
-		seen[name] = true
-	}
-	return uid, containers, nil
+	return uid, importedContainer, nil
 }
 
-// Only a missing-container check can run beside a fill. It cannot add bytes.
-func (c *Controller) pendingChecks(next *snapshotv1alpha1.SnapshotNodeCache, now time.Time) []inspection {
+// Resolve interrupted fills and withdrawn copies before discovery.
+func (c *Controller) pendingChecks(next *snapshotv1alpha1.SnapshotNodeCache) []inspection {
 	var targets []inspection
 	for i := range next.Status.Snapshots {
 		row := &next.Status.Snapshots[i]
-		if !c.retryDue(row.ContentUID, now) {
-			continue
-		}
 		selected := cacheSelection(next, row.ContentUID)
 		target := inspection{uid: row.ContentUID, from: row.State, artifactUID: cacheRowArtifactUID(row)}
 		switch {
-		case c.fill == nil && row.State == snapshotv1alpha1.NodeCacheCopyFilling:
+		case row.State == snapshotv1alpha1.NodeCacheCopyFilling:
 			target.purpose = resolveFill
-			target.withdrawn = c.withdrawn != nil && c.withdrawn.fillingRow(next) == row
-		case c.fill == nil && row.Reason == snapshotv1alpha1.NodeCacheCopyMissing && selected == nil:
+			target.commitFailure = c.commitFailure
+		case selected == nil && needsWithdrawalCheck(row):
 			target.purpose = recoverWithdrawnCopy
-		case row.State == snapshotv1alpha1.NodeCacheCopyReady && selected != nil:
-			target.container, target.report = c.view.nextMiss(row.ContentUID)
-			if target.report == nil || c.fill != nil && c.fill.snapshot.ArtifactUID == target.artifactUID {
-				continue
-			}
-			target.purpose = verifyMissingContainer
+			target.withdrawnRow = row.DeepCopy()
 		default:
+			continue
+		}
+		if c.deferredInspection(target.uid, target.purpose) {
 			continue
 		}
 		target.snapshot = selected.DeepCopy()
@@ -192,30 +163,35 @@ func (c *Controller) pendingChecks(next *snapshotv1alpha1.SnapshotNodeCache, now
 	return targets
 }
 
-// Stage checks the granted directory when space is available. Other copies
-// get one chance to contribute their size before the fill starts.
-func (c *Controller) needsDiscovery(next *snapshotv1alpha1.SnapshotNodeCache, s, grant *snapshotv1alpha1.NodeCacheSnapshot,
-	free uint64, now time.Time,
-) bool {
-	if s.ArtifactUID == "" || cacheRow(next, s.ContentUID) != nil || !c.retryDue(s.ContentUID, now) {
+// A Pending grant can use a local copy at capacity without a download.
+func needsPendingDiscovery(next *snapshotv1alpha1.SnapshotNodeCache, grant *snapshotv1alpha1.NodeCacheSnapshot, free uint64) bool {
+	if grant == nil || free != 0 {
 		return false
 	}
-	_, retry := c.retries[s.ContentUID]
-	return grant == nil || free == 0 || s.ContentUID != grant.ContentUID && !retry
+	row := cacheRow(next, grant.ContentUID)
+	return row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending &&
+		(!checkedPending(row) || row.ArtifactUID != grant.ArtifactUID)
 }
 
 func (c *Controller) discoveryChecks(next *snapshotv1alpha1.SnapshotNodeCache, grant *snapshotv1alpha1.NodeCacheSnapshot,
-	free uint64, now time.Time,
+	free uint64,
 ) []inspection {
-	if len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
-		return nil
-	}
 	var checks []inspection
+	if needsPendingDiscovery(next, grant, free) && !c.deferredInspection(grant.ContentUID, discoverCopy) {
+		target := newDiscoveryInspection(grant)
+		target.from = snapshotv1alpha1.NodeCacheCopyPending
+		checks = append(checks, target)
+	}
+	if len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+		return checks
+	}
 	for i := range next.Spec.Snapshots {
 		s := &next.Spec.Snapshots[i]
-		if c.needsDiscovery(next, s, grant, free, now) {
-			checks = append(checks, newDiscoveryInspection(s))
+		if s.ArtifactUID == "" || cacheRow(next, s.ContentUID) != nil || c.deferredInspection(s.ContentUID, discoverCopy) {
+			continue
 		}
+
+		checks = append(checks, newDiscoveryInspection(s))
 	}
 	return checks
 }
@@ -225,18 +201,11 @@ func newDiscoveryInspection(s *snapshotv1alpha1.NodeCacheSnapshot) inspection {
 }
 
 // Report existing copies first so they get any remaining status rows.
-func (result *outcome) checkedCopies(yield func(inspection, finding) bool) {
+func (c *Controller) onCopiesChecked(next *snapshotv1alpha1.SnapshotNodeCache, result *outcome, now time.Time) {
 	for _, present := range []bool{true, false} {
 		for i, found := range result.findings {
-			target := result.op.targets[i]
-			if found.State.unresolved() || (found.State == CopyPresent) != present {
-				continue
-			}
-			if target.purpose == verifyMissingContainer && found.State != CopyAbsent {
-				continue
-			}
-			if !yield(target, found) {
-				return
+			if !found.State.unresolved() && (found.State == CopyPresent) == present {
+				c.onCopyChecked(next, result.op.targets[i], found, now)
 			}
 		}
 	}
@@ -255,28 +224,13 @@ func (target inspection) matches(row *snapshotv1alpha1.NodeCacheSnapshotStatus, 
 		return false
 	}
 	if target.purpose == recoverWithdrawnCopy {
-		return selected == nil
+		return selected == nil && cacheRowsEqual(row, target.withdrawnRow)
 	}
 	if target.snapshot == nil || selected == nil {
 		// An interrupted fill can publish even after its selection is gone.
 		return target.purpose == resolveFill
 	}
-	return target.snapshot.ArtifactUID == selected.ArtifactUID && target.snapshot.ContentName == selected.ContentName
-}
-
-// A different content may have published the directory while this retry waited.
-func sharedRetry(next *snapshotv1alpha1.SnapshotNodeCache, grant *snapshotv1alpha1.NodeCacheSnapshot) bool {
-	row := cacheRow(next, grant.ContentUID)
-	if row == nil || row.Attempts == 0 {
-		return false
-	}
-	for i := range next.Status.Snapshots {
-		owner := &next.Status.Snapshots[i]
-		if (owner.State == snapshotv1alpha1.NodeCacheCopyReady || owner.State == snapshotv1alpha1.NodeCacheCopyRemoving) && cacheRowArtifactUID(owner) == grant.ArtifactUID {
-			return true
-		}
-	}
-	return false
+	return sameSelection(target.snapshot, selected)
 }
 
 func (c *Controller) onCopyChecked(next *snapshotv1alpha1.SnapshotNodeCache, target inspection, found finding, now time.Time) {
@@ -287,44 +241,46 @@ func (c *Controller) onCopyChecked(next *snapshotv1alpha1.SnapshotNodeCache, tar
 	switch target.purpose {
 	case resolveFill:
 		target.recoverFill(next, row, selected, found, now)
-	case checkSharedRetry:
-		if !cacheGrantMatches(next, *target.snapshot) {
-			return
-		}
-		if found.State == CopyPresent {
-			setRow(next, readyRow(*row, found.artifactUID, found.Size))
-		} else if free, err := cacheFreeBytes(next, c.maxSize); err == nil && free == 0 {
-			setRow(next, *refusedRow(*selected, row))
-		}
-	case verifyMissingContainer:
-		markCopyMissing(row)
 	case recoverWithdrawnCopy:
-		recoverMissingCopy(next, row, found)
+		recoverWithdrawnDirectory(next, row, found)
 	case discoverCopy:
-		recordDiscoveredCopy(next, selected, found)
+		c.recordDiscoveredCopy(next, row, selected, found)
 	}
 }
 
-func recordDiscoveredCopy(next *snapshotv1alpha1.SnapshotNodeCache, selected *snapshotv1alpha1.NodeCacheSnapshot, found finding) {
-	if len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+func (c *Controller) recordDiscoveredCopy(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv1alpha1.NodeCacheSnapshotStatus,
+	selected *snapshotv1alpha1.NodeCacheSnapshot, found finding,
+) {
+	if row != nil {
+		if !cacheGrantMatches(next, *selected) {
+			return
+		}
+	} else if len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
 		return
 	}
 	if found.State == CopyPresent {
-		row := snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: selected.ContentUID}
-		setRow(next, readyRow(row, found.artifactUID, found.Size))
+		setRow(next, readyRow(*cachePending(*selected, nil), selected.ArtifactUID, found.Size))
 		return
 	}
-	// Remember which directory was checked so a later grant can use that result.
+	if row != nil {
+		if free, err := cacheFreeBytes(next, c.maxSize); err == nil && free == 0 {
+			setRow(next, *refusedRow(*selected, row))
+		}
+		return
+	}
+	// Remember which source was checked so a later grant can use that result.
 	pending := cachePending(*selected, nil)
 	pending.ArtifactUID = selected.ArtifactUID
 	setRow(next, *pending)
 }
 
-// A deselected copy reported missing can still have files that PageBroker must remove.
-func recoverMissingCopy(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv1alpha1.NodeCacheSnapshotStatus, found finding) {
+// Only a managed copy can enter Removing.
+func recoverWithdrawnDirectory(next *snapshotv1alpha1.SnapshotNodeCache, row *snapshotv1alpha1.NodeCacheSnapshotStatus, found finding) {
 	switch found.State {
 	case CopyPresent:
-		setRow(next, readyRow(*row, found.artifactUID, found.Size))
+		removing := readyRow(*row, row.ArtifactUID, found.Size)
+		removing.State = snapshotv1alpha1.NodeCacheCopyRemoving
+		*row = removing
 	case CopyAbsent, CopyBlocked:
 		dropRow(next, row.ContentUID)
 	}

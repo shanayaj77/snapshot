@@ -14,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -24,19 +25,23 @@ const (
 	nodeCacheSourceField = "spec.source.from"
 	// Allow five minutes for the first heartbeat and between later ones.
 	nodeCacheStatusMaxAge = 5 * time.Minute
-	// A missing heartbeat sends no event. Check active slots once a minute.
+	nodeCacheFirstRetry   = time.Minute
+	nodeCacheSecondRetry  = 5 * time.Minute
+	// Silent holders and waiting copies share one check.
 	nodeCacheQueueInterval = time.Minute
 )
 
 // A completed copy or a full status table can free a slot before expiry.
 func grantStillNeeded(cache *snapshotv1alpha1.SnapshotNodeCache) bool {
-	uid := cache.Spec.Source.ContentUID
+	source := cache.Spec.Source
+	fresh := source.GrantUID != "" && source.GrantUID != cache.Status.LastGrantUID
 	for _, row := range cache.Status.Snapshots {
-		if row.ContentUID == uid {
-			return row.State == snapshotv1alpha1.NodeCacheCopyPending || row.State == snapshotv1alpha1.NodeCacheCopyFilling
+		if row.ContentUID == source.ContentUID {
+			// Claiming a grant consumes its UID before the worker starts.
+			return row.State == snapshotv1alpha1.NodeCacheCopyFilling || fresh && row.State == snapshotv1alpha1.NodeCacheCopyPending
 		}
 	}
-	return len(cache.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
+	return fresh && len(cache.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
 }
 
 // Older grants without an issue time rely on the last status update alone.
@@ -60,14 +65,14 @@ func (r *SnapshotNodeCacheReconciler) retryNodeCache(kind, name string) {
 	}
 }
 
-// setWaiting keeps names sorted and reports whether this node joined the queue.
+// setWaiting preserves arrival order across repeated watch events.
 func (r *SnapshotNodeCacheReconciler) setWaiting(name string, eligible bool) bool {
-	i, found := slices.BinarySearch(r.waitingNodes, name)
-	if eligible && !found {
-		r.waitingNodes = slices.Insert(r.waitingNodes, i, name)
+	i := slices.Index(r.waitingNodes, name)
+	if eligible && i < 0 {
+		r.waitingNodes = append(r.waitingNodes, name)
 		return true
 	}
-	if !eligible && found {
+	if !eligible && i >= 0 {
 		r.waitingNodes = slices.Delete(r.waitingNodes, i, i+1)
 	}
 	return false
@@ -116,16 +121,18 @@ func (r *SnapshotNodeCacheReconciler) grantDelayed(name string) bool {
 
 func (r *SnapshotNodeCacheReconciler) updateEligibility(name string, node *corev1.Node, cache *snapshotv1alpha1.SnapshotNodeCache) {
 	ready := node != nil && nodeIsReady(node)
-	eligible := cache != nil && nextFillIndex(cache, ready) >= 0
+	index, waiting := nextFillIndex(cache, ready, r.Now())
 	if retry, ok := r.grantRetries[name]; ok {
 		// After releasing one copy and failing to grant the next, the
 		// informer may still show the old grant. Only a live read confirms it.
 		if cache == nil || cache.UID != retry.uid || !cache.DeletionTimestamp.IsZero() ||
-			!ready || (!eligible && cache.Spec.Source == nil) {
+			!ready || (!waiting && cache.Spec.Source == nil) {
 			delete(r.grantRetries, name)
 		}
 	}
-	if r.setWaiting(name, !r.grantDelayed(name) && eligible) {
+	// A different copy can become runnable while this node waits for a retry.
+	queued := !r.grantDelayed(name) && waiting
+	if r.setWaiting(name, queued) || queued && index >= 0 {
 		r.enqueueNodeCache(nodeCacheDispatch)
 	}
 }
@@ -159,41 +166,45 @@ func (r *SnapshotNodeCacheReconciler) refreshNodeScheduling(ctx context.Context,
 	return nil
 }
 
-// nextFillIndex returns the index of the next snapshot the node can fill, or -1 if no copy
-// can start. A running fill blocks the whole node.
-func nextFillIndex(cache *snapshotv1alpha1.SnapshotNodeCache, ready bool) int {
-	if !ready || !cache.DeletionTimestamp.IsZero() || cache.Spec.Source != nil {
-		return -1
+// nextFillIndex returns the first runnable copy and whether the node has
+// work. A node with only delayed copies stays in the queue without a slot.
+func nextFillIndex(cache *snapshotv1alpha1.SnapshotNodeCache, ready bool, now time.Time) (int, bool) {
+	if cache == nil || !ready || !cache.DeletionTimestamp.IsZero() || cache.Spec.Source != nil {
+		return -1, false
 	}
-	states := make(map[string]snapshotv1alpha1.NodeCacheCopyState, len(cache.Status.Snapshots))
-	for _, row := range cache.Status.Snapshots {
+	rows := make(map[string]*snapshotv1alpha1.NodeCacheSnapshotStatus, len(cache.Status.Snapshots))
+	for i := range cache.Status.Snapshots {
+		row := &cache.Status.Snapshots[i]
 		if row.State == snapshotv1alpha1.NodeCacheCopyFilling {
-			return -1
+			return -1, false
 		}
-		states[row.ContentUID] = row.State
+		rows[row.ContentUID] = row
 	}
-	room := len(cache.Status.Snapshots) < snapshotv1alpha1.NodeCacheMaxSnapshots
+	waiting := false
 	for i, entry := range cache.Spec.Snapshots {
-		state, present := states[entry.ContentUID]
-		if (present && state == snapshotv1alpha1.NodeCacheCopyPending) || (!present && room) {
-			return i
+		row := rows[entry.ContentUID]
+		if row == nil {
+			if len(rows) < snapshotv1alpha1.NodeCacheMaxSnapshots {
+				return i, true
+			}
+			continue
 		}
+		if row.State != snapshotv1alpha1.NodeCacheCopyPending || row.Attempts >= snapshotv1alpha1.NodeCacheMaxAttempts {
+			continue
+		}
+		if row.Attempts == 0 || row.LastFailureTime == nil {
+			return i, true
+		}
+		delay := nodeCacheFirstRetry
+		if row.Attempts == 2 {
+			delay = nodeCacheSecondRetry
+		}
+		if now.Sub(row.LastFailureTime.Time) >= delay {
+			return i, true
+		}
+		waiting = true
 	}
-	return -1
-}
-
-// Rotate past the last confirmed grant, wrapping at the end.
-func (r *SnapshotNodeCacheReconciler) popWaitingNode() string {
-	i, found := slices.BinarySearch(r.waitingNodes, r.lastServed)
-	if found {
-		i++
-	}
-	if i == len(r.waitingNodes) {
-		i = 0
-	}
-	name := r.waitingNodes[i]
-	r.waitingNodes = slices.Delete(r.waitingNodes, i, i+1)
-	return name
+	return -1, waiting
 }
 
 // dispatchFills counts committed grants across all stores before admitting new work.
@@ -205,7 +216,7 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 	}
 	held := len(holders.Items)
 	defer func() {
-		if held > 0 {
+		if held > 0 || len(r.waitingNodes) > 0 {
 			r.scheduleGrantCheck()
 		}
 	}()
@@ -241,14 +252,17 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 			r.retryNodeCache(nodeCacheSchedulingWork, cache.Name)
 			failures = append(failures, err)
 		} else if node != nil {
-			r.setWaiting(cache.Name, nextFillIndex(cache, nodeIsReady(node)) >= 0)
+			_, waiting := nextFillIndex(cache, nodeIsReady(node), r.Now())
+			r.setWaiting(cache.Name, waiting)
 		}
 	}
-	for held < r.MaxStoreFills && len(r.waitingNodes) > 0 {
+	// A deferred node goes to the tail and gets one turn per pass.
+	for remaining := len(r.waitingNodes); remaining > 0 && held < r.MaxStoreFills; remaining-- {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}
-		name := r.popWaitingNode()
+		name := r.waitingNodes[0]
+		r.waitingNodes = r.waitingNodes[1:]
 		if r.grantDelayed(name) {
 			continue
 		}
@@ -281,7 +295,6 @@ func (r *SnapshotNodeCacheReconciler) dispatchFills(ctx context.Context) error {
 		}
 		delete(r.grantRetries, name)
 		held++
-		r.lastServed = name
 	}
 	return errors.Join(failures...)
 }
@@ -313,14 +326,18 @@ func (r *SnapshotNodeCacheReconciler) readCandidate(ctx context.Context, name st
 	if err != nil || node == nil {
 		return nil, false, err
 	}
-	index := nextFillIndex(cache, nodeIsReady(node))
+	index, waiting := nextFillIndex(cache, nodeIsReady(node), r.Now())
 	if index < 0 {
+		if waiting {
+			r.waitingNodes = append(r.waitingNodes, name)
+		}
 		return nil, false, nil
 	}
 	// Selection withdraws the source if the copy is deselected after this grant.
 	cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{
 		ContentUID: cache.Spec.Snapshots[index].ContentUID,
 		From:       snapshotv1alpha1.NodeCacheSourceFromStore,
+		GrantUID:   string(uuid.NewUUID()),
 		GrantedAt:  &metav1.Time{Time: r.Now().UTC().Truncate(time.Second)},
 	}
 	return cache, false, nil

@@ -132,7 +132,7 @@ func TestCacheRemovalLostReplyAndPatchAreRetried(t *testing.T) {
 		h.start()
 		h.call("delete")
 		synctest.Wait()
-		h.clock.Step(time.Second)
+		h.clock.Step(time.Minute)
 		synctest.Wait()
 		require.True(t, lostPatch.Load())
 		h.clock.Step(time.Second)
@@ -243,7 +243,7 @@ func TestCacheRemovalFreesCapacityWithoutRetryingMissingCopy(t *testing.T) {
 	assert.Zero(t, missing.Status.Used.Value())
 }
 
-func TestCacheRemovalWrapsAfterLastBusyReader(t *testing.T) {
+func TestCacheBusyRemovalsShareOneRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheReadyFixture()
 		obj.Spec.Snapshots = nil
@@ -260,9 +260,15 @@ func TestCacheRemovalWrapsAfterLastBusyReader(t *testing.T) {
 			require.Equal(t, uid, h.call("delete").uid)
 		}
 		require.Empty(t, h.broker.calls)
-		h.tick(time.Second)
+		h.tick(30 * time.Second)
 		synctest.Wait()
-		require.Equal(t, "a", h.call("delete").uid)
+		require.Empty(t, h.broker.calls)
+		h.clock.Step(30 * time.Second)
+		synctest.Wait()
+		for _, uid := range []string{"a", "content-uid", "z"} {
+			require.Equal(t, uid, h.call("delete").uid)
+		}
+		require.Empty(t, h.broker.calls)
 	})
 }
 
@@ -365,7 +371,7 @@ func TestCacheRemovalRecoversExistingCopyAfterSizeLimit(t *testing.T) {
 			require.Zero(t, row.Attempts)
 			h.event("CopyFailed")
 
-			// A copy appeared since the size refusal. Stage must leave it intact.
+			// A copy appeared since the size refusal. Discovery can adopt it.
 			writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
 			h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 				o.Spec.Snapshots = o.Spec.Snapshots[:1]
@@ -375,21 +381,19 @@ func TestCacheRemovalRecoversExistingCopyAfterSizeLimit(t *testing.T) {
 			})
 			h.event("CopyRemoved")
 			ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
-			want := []string{"clean", "delete"}
 			if mode == "new grant" {
 				// Discovery recovered the copy before the next grant. No fill ended.
 				h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, 0) })
-				version := readNodeCache(t, h).ResourceVersion
+				version := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+					return o.Spec.Source != nil && o.Status.LastGrantUID == o.Spec.Source.GrantUID
+				}).ResourceVersion
 				waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.Ready && d.ResourceVersion == version })
-			} else {
-				h.event(eventCopyReady)
-				want = append(want, "stage", "abort")
 			}
 			h.stop()
 			assert.Zero(t, cacheRow(ready, "content-uid").Attempts)
 			assert.Positive(t, ready.Status.Used.Value())
-			assert.Equal(t, want, cacheOperations(h.broker))
-			assert.Empty(t, h.events, "adopting a readable copy must not emit another failure")
+			assert.Equal(t, []string{"clean", "delete"}, cacheOperations(h.broker))
+			assert.Empty(t, h.events, "discovery does not report a fill transition")
 		})
 	}
 }
@@ -428,6 +432,8 @@ func TestCacheRemovalFreedRoomSupersedesInFlightSizeRefusal(t *testing.T) {
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "old") == nil })
 	once.Do(func() { close(release) })
 	h.call("abort")
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyPending))
+	h.grant(0)
 	h.call("stage")
 	h.call("commit")
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
@@ -905,12 +911,12 @@ func TestCacheRemovalPublishesWithdrawalSeenByStatusWrite(t *testing.T) {
 	assert.Equal(t, "CopyRemoved", events.Items[0].Reason)
 }
 
-func TestCacheRemovalUsesRecordedDirectoryWithoutContent(t *testing.T) {
+func TestCacheRemovalUsesLocalUIDWithoutContent(t *testing.T) {
 	for _, restart := range []bool{false, true} {
-		for _, directoryUID := range []string{"directory-uid", ""} {
-			t.Run(fmt.Sprintf("restart=%t/uid=%s", restart, directoryUID), func(t *testing.T) {
+		for _, sourceUID := range []string{"source-uid", ""} {
+			t.Run(fmt.Sprintf("restart=%t/uid=%s", restart, sourceUID), func(t *testing.T) {
 				obj, _ := cacheReadyFixture()
-				obj.Status.Snapshots[0].ArtifactUID = directoryUID
+				obj.Status.Snapshots[0].ArtifactUID = sourceUID
 				if restart {
 					first := newCacheHarness(t, obj, nil, interceptor.Funcs{})
 					first.start()
@@ -922,11 +928,7 @@ func TestCacheRemovalUsesRecordedDirectoryWithoutContent(t *testing.T) {
 				h.broker.delete = func(context.Context, string) error { return nil }
 				h.start()
 				call := h.call("delete")
-				want := directoryUID
-				if want == "" {
-					want = "content-uid"
-				}
-				assert.Equal(t, want, call.uid)
+				assert.Equal(t, "content-uid", call.uid)
 				h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return len(o.Status.Snapshots) == 0 })
 			})
 		}

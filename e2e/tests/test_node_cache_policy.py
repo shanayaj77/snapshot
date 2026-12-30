@@ -13,7 +13,7 @@ import pytest
 from kubernetes import client
 from kubernetes.utils.quantity import parse_quantity
 
-from snapshot_e2e import group_tcp, k8s, lifecycle as snap, node_cache as cache, stores
+from snapshot_e2e import group_tcp, k8s, lifecycle as snap, node_cache as cache, sharing, stores
 from snapshot_e2e.workloads import TestRun as Run
 from test_shared_snapshot_import import import_snapshot, imports, restore_in_namespace, stored_files  # noqa: F401
 from test_snapshot_stores import checkpoint, finish_restore, multi_store, prepare_restore, restore, scope, start_restore  # noqa: F401
@@ -99,9 +99,8 @@ def _ready(value, saved, node=None):
     obj, row = value.wait_row(node, saved.uid, "Ready")
     assert cache.selected(obj, saved.uid)
     cache.check_accounting(obj, value.max_size)
-    physical = row.get("artifactUID")
-    assert physical, "Ready must identify its physical publication"
-    value.publication(node, physical, present=True)
+    assert row["contentUID"] == saved.uid
+    value.publication(node, saved.uid, present=True)
     return obj, row
 
 
@@ -130,7 +129,7 @@ def _last_policy(value):
         assert retained["status"]["used"] == initial["status"]["used"]
     value.withdraw(second)
     value.wait_untracked(node, saved.uid)
-    value.publication(node, row["artifactUID"], present=False)
+    value.publication(node, row["contentUID"], present=False)
     snap.wait_for("empty cache deleted", lambda: True if cache.cache_object(node) is None else None, 180)
 
 
@@ -139,7 +138,7 @@ def _disable_and_reset(value):
     node = value.nodes[0]
     policy = _select(value, saved)
     _, row = _ready(value, saved)
-    marker = shlex.quote(f"/local/artifacts/{row['artifactUID']}/.snapshot-managed")
+    marker = shlex.quote(f"/local/artifacts/{row['contentUID']}/.snapshot-managed")
     identity = f"/local/marker-{saved.uid}"
     value.temporary_paths.add(identity)
     stat = f"stat -c '%d:%i:%z' {marker}"
@@ -157,7 +156,7 @@ def _disable_and_reset(value):
         touch {staged}/payload {detached}/payload
     """)
     value.configure(size=None)
-    value.publication(node, row["artifactUID"], present=True)
+    value.publication(node, row["contentUID"], present=True)
     value.script(node, f"test -f {staged}/payload; test -f {detached}/payload")
     value.configure(size="1Gi")
     value.script(node, f"test ! -e {staged}; test ! -e {detached}")
@@ -185,7 +184,7 @@ def _capacity(value):
     assert min(a, b) > 0
     value.withdraw(second_policy)
     value.wait_untracked(node, second.uid)
-    value.publication(node, second_row["artifactUID"], present=False)
+    value.publication(node, second_row["contentUID"], present=False)
     retained, _ = _ready(value, first)
     cache.check_retained(original, retained, first.uid)
     limit = a + b - 1
@@ -206,11 +205,11 @@ def _capacity(value):
     cache.check_retained(original, current, first.uid)
     snap.wait_for("size refusal event", lambda: cache.event_count(
         node, current["metadata"]["uid"], second.uid, "CopyFailed") or None, 90)
-    value.publication(node, second_row["artifactUID"], present=False)
+    value.publication(node, second_row["contentUID"], present=False)
     _restore(value, first)
     value.withdraw(first_policy)
     value.wait_untracked(node, first.uid)
-    value.publication(node, first_row["artifactUID"], present=False)
+    value.publication(node, first_row["contentUID"], present=False)
     _ready(value, second)
     _restore(value, second)
 
@@ -220,7 +219,7 @@ def _missing(value):
     node = value.nodes[0]
     _select(value, saved)
     obj, row = _ready(value, saved)
-    physical = row["artifactUID"]
+    physical = row["contentUID"]
     assert physical == saved.uid
     value.script(node, f"test ! -L /local/artifacts; rm -rf -- {shlex.quote('/local/artifacts/' + physical)}")
     _restore(value, saved, expected=cache.ABSENT_SOURCE)
@@ -259,7 +258,7 @@ def _withdrawal(value, record_property):
         assert final.uid == admitted.uid
         record_property("withdrawal_coverage", f"before={state}, Ready observed={final.ready}, "
                         "transfer overlap unconfirmed")
-    value.publication(node, value.copies[saved.uid], present=False)
+    value.publication(node, saved.uid, present=False)
 
 
 def _manual(value):
@@ -279,7 +278,7 @@ def _manual(value):
         seed_policy = _select(value, saved)
         seeded, row = _ready(value, saved)
         snap.wait_for("seed publication event", lambda: True if cache.event_count(node, seeded["metadata"]["uid"], saved.uid, "CopyReady") >= 1 else None, 90)
-        physical = row["artifactUID"]
+        physical = row["contentUID"]
         backup = f"/local/manual-seed-{physical}"
         value.temporary_paths.add(backup)
         value.script(node, f"test ! -e {shlex.quote(backup)}; cp -a {shlex.quote('/local/artifacts/' + physical)} {shlex.quote(backup)}; rm -- {shlex.quote(backup + '/.snapshot-managed')}")
@@ -366,7 +365,7 @@ def test_only_selected_nodes_hold_a_node_cache_copy(two_node_cache):
         and not cache.selected(cache.cache_object(other), saved.uid)
     ) else None, 180)
     value.wait_untracked(other, saved.uid)
-    value.publication(other, other_row["artifactUID"], present=False)
+    value.publication(other, other_row["contentUID"], present=False)
     retained, _ = _ready(value, saved)
     cache.check_retained(original, retained, saved.uid)
     _restore(value, saved)
@@ -389,6 +388,38 @@ def test_fills_on_two_nodes_stay_within_the_store_limit(two_node_cache):
         results = [observed.wait(node, "Filling, Ready and grant release", lambda item: item.released)
                    for node in value.nodes]
         assert any(item.waited for item in results), results
+        assert all(len(item.attempts) == 1 and not item.failed for item in results), results
+
+
+@pytest.mark.pod_group
+@pytest.mark.serial
+def test_a_failed_fill_releases_the_slot_before_retry(two_node_cache):
+    value = two_node_cache
+    saved = _save(value)
+    first, second = value.nodes
+    assert value.max_fills == 1
+    # An unmarked directory blocks publication only on the first node.
+    root = shlex.quote(f"/local/artifacts/{saved.uid}")
+    value.script(first, f"test ! -L /local/artifacts; mkdir -p /local/artifacts; mkdir -- {root}")
+    value.artifacts.add(saved.uid)
+    value.manual.add(saved.uid)
+    with cache.GrantWatch(saved.uid, 1) as observed:
+        _select(value, saved, nodes=[first])
+        failure = observed.wait(first, "failed grant released", lambda item: item.released_failure, timeout=360)
+        assert failure.attempts == (failure.released_failure,)
+        value.choose_nodes(value.nodes)
+        observed.wait(second, "other node granted during retry delay", lambda item: item.admitted)
+        assert observed.evidence()[first].attempts == failure.attempts
+        value.script(first, f"rmdir -- {root}")
+        value.manual.remove(saved.uid)
+        _ready(value, saved, second)
+        other = observed.wait(second, "other node released the grant", lambda item: item.released)
+        assert not other.failed and len(other.attempts) == 1
+        _ready(value, saved, first)
+        retry = observed.wait(first, "fresh grant completed", lambda item: item.released)
+        assert retry.uid == failure.uid and len(retry.attempts) == 2
+        assert retry.attempts[0] != retry.attempts[1]
+    _restore(value, saved, node=first)
 
 
 def _check_removing(value, saved, initial, reselect, deadline):
@@ -401,7 +432,7 @@ def _check_removing(value, saved, initial, reselect, deadline):
     assert removing["artifactUID"] == initial["artifactUID"]
     assert parse_quantity(removing["size"]) == parse_quantity(initial["size"])
     assert parse_quantity(current["status"]["used"]) == parse_quantity(initial["size"])
-    value.publication(node, initial["artifactUID"], present=True, deadline=deadline)
+    value.publication(node, initial["contentUID"], present=True, deadline=deadline)
     if reselect:
         _select(value, saved, deadline=deadline)
 
@@ -463,11 +494,11 @@ def _reader(value, *, reselect):
                 return None
 
             snap.wait_for("removal followed by a fresh fill", removal_and_refill, 90)
-            value.script(node, f"test ! -e {shlex.quote('/local/.delete/' + initial['artifactUID'])}")
+            value.script(node, f"test ! -e {shlex.quote('/local/.delete/' + initial['contentUID'])}")
         else:
             value.wait_untracked(node, saved.uid)
             observed.wait(node, "reader released and cache deleted", lambda item: item.gone, timeout=180)
-            value.publication(node, initial["artifactUID"], present=False)
+            value.publication(node, initial["contentUID"], present=False)
 
 
 @pytest.mark.pod_group
@@ -544,27 +575,46 @@ def imported_cache(request, config, run, record_property, imports):
 
 
 @pytest.mark.serial
-def test_an_imported_s3_snapshot_is_cached_in_its_original_directory(imported_cache, scope, imports):
+def test_imported_s3_snapshots_use_the_local_content_directory(imported_cache, scope, imports):
     value = imported_cache
     node = value.nodes[0]
     store = scope.s3("imp", reclaim_policy="Retain")
     saved, namespace, bound, _, before = import_snapshot(value.config, value.run, imports, store, bounded=True)
     imported = replace(saved, content=bound)
     artifact = saved.content["status"]["storage"]["artifacts"][0]
-    physical = artifact["artifactHandle"].split("/")[1]
-    assert physical == saved.uid != imported.uid
-    value.choose_nodes([node])
-    policy = value.policy([(namespace, saved.run.snapshot_name)])
-    _, row = _ready(value, imported)
-    assert row["artifactUID"] == physical
-    logical = shlex.quote(f"/local/artifacts/{imported.uid}")
-    value.script(node, f"test ! -e {logical}; test ! -L {logical}")
+    source_uid = artifact["artifactHandle"].split("/")[1]
+    assert source_uid == saved.uid != imported.uid
+    other = imports.namespace("other")
+    shared = imports.shared_snapshot("other", store=store, artifacts=[artifact], allowed_namespaces=[other])
+    sharing.wait_for_shared_snapshot_ready(shared)
+    sharing.create_podsnapshot_from(other, saved.run.snapshot_name, shared)
+    _, second = snap.wait_for_snapshot_ready(other, saved.run.snapshot_name)
+    assert second["metadata"]["uid"] == imported.uid
 
-    owner = value.track_restore(saved.run, namespace)
-    restore_in_namespace(value.config, saved, namespace, node=node, owner=owner)
+    value.choose_nodes([node])
+    first_policy = value.policy([(namespace, saved.run.snapshot_name)])
+    second_policy = value.policy([(other, saved.run.snapshot_name)])
+
+    def selected_by(*policies):
+        entry = cache.selection(cache.cache_object(node), imported.uid)
+        return entry if entry and set(entry["policies"]) == set(policies) else None
+
+    snap.wait_for("both policies select one copy", lambda: selected_by(first_policy, second_policy), 90)
+    _, row = _ready(value, imported)
+    assert row["artifactUID"] == source_uid
+    original = shlex.quote(f"/local/artifacts/{source_uid}")
+    value.script(node, f"test ! -e {original}; test ! -L {original}")
+
+    value.withdraw(first_policy)
+    snap.wait_for("one policy still selects the copy", lambda: selected_by(second_policy), 90)
+    snap.restart_agent(value.config, node, request_timeout=cache.REQUEST_TIMEOUT)
+    _, current = _ready(value, imported)
+    assert current["size"] == row["size"]
+    owner = value.track_restore(saved.run, other)
+    restore_in_namespace(value.config, saved, other, node=node, owner=owner)
     cache.assert_restore_source(owner, node, cache.CACHE_SOURCE)
     owner.delete()
-    value.withdraw(policy)
+    value.withdraw(second_policy)
     value.wait_untracked(node, imported.uid)
-    value.publication(node, physical, present=False)
+    value.publication(node, imported.uid, present=False)
     assert before <= stored_files(value.config, store, saved.node, bounded=True)

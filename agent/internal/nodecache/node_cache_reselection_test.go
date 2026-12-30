@@ -145,25 +145,6 @@ func TestCacheRemovalConfirmationSurvivesLostReplyRestartAndReselection(t *testi
 	assert.Equal(t, []string{"clean", "delete"}, cacheOperations(restarted.broker))
 }
 
-func TestCacheRemovalPreservesSelectedImportWithoutRow(t *testing.T) {
-	obj, content := cacheReadyFixture()
-	obj.Spec.Snapshots[0].ContentUID = "import-uid"
-	obj.Spec.Snapshots[0].ContentName = "imported"
-	content.Name, content.UID = "imported", "import-uid"
-	content.Spec.Source = nil
-	content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/physical-uid/containers/main"
-	obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
-	obj.Status.Snapshots[0].ArtifactUID = "physical-uid"
-	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	path := writeManagedCopy(t, h.broker.basePath, "physical-uid", "physical-uid", "main")
-	h.start()
-	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
-	h.event(eventCopyRemoved)
-	h.stop()
-	require.DirExists(t, path)
-	assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
-}
-
 func TestCacheImportedManagedRestoreAndMissingUseSeparateIdentities(t *testing.T) {
 	obj, content := cacheReadyFixture()
 	content.Spec.Source = nil
@@ -171,10 +152,10 @@ func TestCacheImportedManagedRestoreAndMissingUseSeparateIdentities(t *testing.T
 	obj.Spec.Snapshots[0].ArtifactUID = "physical-uid"
 	obj.Status.Snapshots[0].ArtifactUID = "physical-uid"
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	path := writeManagedCopy(t, h.broker.basePath, "physical-uid", "physical-uid", "main")
+	path := writeManagedCopy(t, h.broker.basePath, "content-uid", "physical-uid", "main")
 	h.start()
-	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
-	waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.Ready })
+	// Cleanup starts after the initial status write publishes the current version.
+	h.call("clean")
 	copy, miss := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "physical-uid", "main", h.controller.RestoreAccess())
 	require.NotNil(t, copy)
 	assert.Empty(t, miss)
@@ -182,7 +163,7 @@ func TestCacheImportedManagedRestoreAndMissingUseSeparateIdentities(t *testing.T
 	wrong, reason := localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "other-uid", "main", h.controller.RestoreAccess())
 	assert.Nil(t, wrong)
 	assert.NotEmpty(t, reason)
-	root, err := artifact.ResolveContentRoot(h.broker.basePath, "physical-uid")
+	root, err := artifact.ResolveContentRoot(h.broker.basePath, "content-uid")
 	require.NoError(t, err)
 	require.NoError(t, os.RemoveAll(root))
 	copy, miss = localcopy.ForRestore(logr.Discard(), "pod", h.broker.basePath, "content-uid", "physical-uid", "main", h.controller.RestoreAccess())

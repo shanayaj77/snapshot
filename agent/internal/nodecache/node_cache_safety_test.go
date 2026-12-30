@@ -158,7 +158,7 @@ func TestCacheAbortFailurePreservesSizeRefusal(t *testing.T) {
 			synctest.Wait()
 			row := cacheRow(readNodeCache(t, h), "content-uid")
 			require.Equal(t, attempts, row.Attempts)
-			require.Equal(t, []string{"clean", "stage", "abort", "clean"}, cacheOperations(h.broker))
+			require.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
 			require.Equal(t, snapshotv1alpha1.NodeCacheCopySizeLimit, row.Reason)
 		})
 	}

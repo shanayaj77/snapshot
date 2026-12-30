@@ -313,7 +313,8 @@ RequestFailed(const Request& request, Failure::Code code, const std::string& mes
 {
   Response response;
   response.set_request_id(request.request_id());
-  response.set_transaction_id(request.transaction_id());
+  if (request.has_transaction_id())
+    response.set_transaction_id(request.transaction_id());
   response.mutable_failure()->set_code(code);
   response.mutable_failure()->set_message(message);
   return response;
@@ -382,8 +383,8 @@ ResultName(const Response& response)
       return "aborted";
     case Response::kGetArtifactMetadataComplete:
       return "artifact_metadata";
-    case Response::kFillNodeCacheComplete:
-      return "node_cache_filled";
+    case Response::kNodeCacheFillStaged:
+      return "node_cache_fill_staged";
     case Response::kProbeNodeCacheCopyComplete:
       return "node_cache_copy_probed";
     case Response::kInspectNodeCacheCopyComplete:
@@ -407,8 +408,11 @@ LogOutcome(const Request& request, const Response& response,
            std::optional<std::chrono::milliseconds> duration = std::nullopt)
 {
   std::osyncstream log(std::cerr);
-  log << "transaction=" << request.transaction_id()
-      << " command=" << CommandName(request.command_case())
+  if (request.has_transaction_id())
+    log << "transaction=" << request.transaction_id();
+  else
+    log << "request=" << request.request_id();
+  log << " command=" << CommandName(request.command_case())
       << " result=" << ResultName(response);
   if (duration) {
     log << " duration_ms=" << duration->count();

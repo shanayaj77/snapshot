@@ -216,7 +216,7 @@ func TestCacheUncertainCommitDoesNotBlockOtherRemoval(t *testing.T) {
 	}
 	assert.Equal(t, 1, stages)
 	uncertain.Store(false)
-	h.tick(5 * time.Second)
+	h.tick(time.Minute)
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
 		r := cacheRow(o, "content-uid")
 		return r != nil && r.Attempts == 1 && r.LastFailureTime != nil
@@ -422,7 +422,7 @@ func TestCacheUnreadablePublicationCompletesRemoval(t *testing.T) {
 					return os.RemoveAll(root)
 				}
 				restore()
-				h.tick(5 * time.Second)
+				h.tick(time.Minute)
 				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
 				assert.Positive(t, ready.Status.Used.Value())
 				select {
@@ -579,6 +579,10 @@ func TestCacheWithdrawnPendingRejectsUnsafeDetachedPaths(t *testing.T) {
 			stored := &snapshotv1alpha1.SnapshotNodeCache{}
 			require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, stored))
 			require.NotNil(t, cacheRow(stored, "content-uid"))
+			if kind == "both trees" {
+				require.DirExists(t, filepath.Join(h.broker.basePath, "artifacts", "content-uid"))
+				require.DirExists(t, path)
+			}
 			assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 			require.FileExists(t, filepath.Join(outside, "keep"))
 		})
@@ -624,14 +628,14 @@ func TestCacheDetachedRemovalObjectReplacementPreservesNewCopy(t *testing.T) {
 		waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" && !d.Ready })
 		synctest.Wait()
 		before := deletes.Load()
-		h.tick(cacheProbeRetryInterval)
+		h.tick(time.Minute)
 		synctest.Wait()
 		assert.False(t, h.controller.RestoreAccess().Lookup("content-uid").Ready)
 		assert.Equal(t, before, deletes.Load(), "old work cannot send Delete under new object authority")
 		// Model the broker's detached-only recovery, with a published replacement
 		// present. The agent must permit that replacement after cleanup is known.
 		require.NoError(t, os.RemoveAll(detached))
-		h.tick(cacheProbeRetryInterval)
+		h.tick(time.Minute)
 		waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.CacheUID == "replacement" && !d.Removing })
 		h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
 			r := cacheRow(o, "content-uid")
@@ -768,50 +772,45 @@ func TestCachePendingRemovalRowsUseSeparateStatusPasses(t *testing.T) {
 	})
 }
 
-func TestCacheSlowProbesYieldToRemoval(t *testing.T) {
+func TestCacheSlowWithdrawnMissingCopiesYieldToRemoval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheReadyFixture()
-		for _, uid := range []string{"second", "remove"} {
-			s := obj.Spec.Snapshots[0]
-			s.ContentUID, s.ArtifactUID, s.ContentName = uid, uid, uid
-			obj.Status.Snapshots = append(obj.Status.Snapshots, readyRow(*cachePending(s, nil), uid, 10))
-			if uid == "second" {
-				obj.Spec.Snapshots = append(obj.Spec.Snapshots, s)
+		for _, uid := range []string{"first", "second", "remove"} {
+			selected := obj.Spec.Snapshots[0]
+			selected.ContentUID, selected.ArtifactUID = uid, uid
+			row := readyRow(*cachePending(selected, nil), uid, 10)
+			if uid != "remove" {
+				markCopyMissing(&row)
 			}
+			obj.Status.Snapshots = append(obj.Status.Snapshots, row)
 		}
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-		release := make(chan struct{})
-		h.broker.clean = func(ctx context.Context) error {
-			select {
-			case <-release:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
+		var checks, atDelete atomic.Int32
+		h.broker.inspect = func(_ context.Context, uid string) (CopyStatus, error) {
+			if uid == "first" || uid == "second" {
+				if checks.Add(1) <= 6 {
+					h.clock.Step(cacheBrokerCallTimeout)
+				}
+				return CopyStatus{}, context.DeadlineExceeded
 			}
-		}
-		var probes, atDelete atomic.Int32
-		h.broker.probe = func(context.Context, string, string) (CopyState, error) {
-			if probes.Add(1) <= 6 {
-				h.clock.Step(cacheBrokerCallTimeout)
-			}
-			return CopyUnknown, context.DeadlineExceeded
+			return CopyStatus{}, errors.New("unexpected inspection")
 		}
 		h.broker.delete = func(context.Context, string) error {
-			atDelete.CompareAndSwap(0, probes.Load())
+			atDelete.CompareAndSwap(0, checks.Load())
 			return errCacheCopyInUse
 		}
 		h.start()
 		h.call("clean")
-		access := h.controller.RestoreAccess()
-		for _, s := range obj.Spec.Snapshots {
-			access.ReportMissing(access.Lookup(s.ContentUID), "main")
+		synctest.Wait()
+		require.EqualValues(t, 2, atDelete.Load())
+		require.Equal(t, atDelete.Load(), checks.Load())
+		h.clock.Step(time.Minute)
+		synctest.Wait()
+		require.Greater(t, checks.Load(), atDelete.Load())
+		live := readNodeCache(t, h)
+		require.Equal(t, snapshotv1alpha1.NodeCacheCopyRemoving, cacheRow(live, "remove").State)
+		for _, uid := range []string{"first", "second"} {
+			require.Equal(t, snapshotv1alpha1.NodeCacheCopyMissing, cacheRow(live, uid).Reason)
 		}
-		synctest.Wait()
-		close(release)
-		synctest.Wait()
-		require.Positive(t, atDelete.Load())
-		require.LessOrEqual(t, atDelete.Load(), int32(2))
-		require.Greater(t, probes.Load(), atDelete.Load())
-		require.EqualValues(t, 30, readNodeCache(t, h).Status.Used.Value())
 	})
 }

@@ -31,7 +31,7 @@ const (
 	NodeCacheCopyState_ABSENT                            NodeCacheCopyState = 1
 	NodeCacheCopyState_DELETION_PENDING                  NodeCacheCopyState = 2 // Detached from publication, still occupies disk space.
 	NodeCacheCopyState_PRESENT                           NodeCacheCopyState = 3 // Probe only. Does not establish ownership.
-	NodeCacheCopyState_UNMANAGED                         NodeCacheCopyState = 4 // Inspect only. Never adopt this directory.
+	NodeCacheCopyState_UNMANAGED                         NodeCacheCopyState = 4 // Inspect only. No valid ownership marker. Never adopt this directory.
 	NodeCacheCopyState_MANAGED                           NodeCacheCopyState = 5 // Inspect only. Published under the managed marker.
 )
 
@@ -1504,7 +1504,7 @@ func (x *NodeCacheSource) GetArtifact() *PublishedArtifact {
 // A full slot pool returns UNAVAILABLE before any store I/O.
 type FillNodeCacheRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// UID naming the copy directory; for imported content, the UID in its artifact handle.
+	// Local PodSnapshotContent UID under artifacts/. An import keeps its original UID in the source.
 	ArtifactUid string             `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
 	Sources     []*NodeCacheSource `protobuf:"bytes,2,rep,name=sources,proto3" json:"sources,omitempty"`
 	FreeBytes   uint64             `protobuf:"varint,3,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"` // Room left under the node cache size limit.
@@ -1573,27 +1573,28 @@ func (x *FillNodeCacheRequest) GetTransactionTimeoutSeconds() uint32 {
 	return 0
 }
 
-type FillNodeCacheComplete struct {
+// The copy is staged. Commit publishes it and Abort removes it.
+type NodeCacheFillStaged struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SizeBytes     uint64                 `protobuf:"varint,1,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *FillNodeCacheComplete) Reset() {
-	*x = FillNodeCacheComplete{}
+func (x *NodeCacheFillStaged) Reset() {
+	*x = NodeCacheFillStaged{}
 	mi := &file_v1_pagebroker_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *FillNodeCacheComplete) String() string {
+func (x *NodeCacheFillStaged) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*FillNodeCacheComplete) ProtoMessage() {}
+func (*NodeCacheFillStaged) ProtoMessage() {}
 
-func (x *FillNodeCacheComplete) ProtoReflect() protoreflect.Message {
+func (x *NodeCacheFillStaged) ProtoReflect() protoreflect.Message {
 	mi := &file_v1_pagebroker_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1605,12 +1606,12 @@ func (x *FillNodeCacheComplete) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use FillNodeCacheComplete.ProtoReflect.Descriptor instead.
-func (*FillNodeCacheComplete) Descriptor() ([]byte, []int) {
+// Deprecated: Use NodeCacheFillStaged.ProtoReflect.Descriptor instead.
+func (*NodeCacheFillStaged) Descriptor() ([]byte, []int) {
 	return file_v1_pagebroker_proto_rawDescGZIP(), []int{20}
 }
 
-func (x *FillNodeCacheComplete) GetSizeBytes() uint64 {
+func (x *NodeCacheFillStaged) GetSizeBytes() uint64 {
 	if x != nil {
 		return x.SizeBytes
 	}
@@ -1623,7 +1624,7 @@ func (x *FillNodeCacheComplete) GetSizeBytes() uint64 {
 // Succeed when both paths are absent. Writable caches clear leftovers at startup.
 type DeleteNodeCacheCopyRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// UID naming the copy directory; for imported content, the UID in its artifact handle.
+	// Local PodSnapshotContent UID under artifacts/. An import keeps its original UID in the source.
 	ArtifactUid   string `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1704,9 +1705,10 @@ func (*DeleteNodeCacheCopyComplete) Descriptor() ([]byte, []int) {
 
 // Check only the path. An empty container name selects the copy directory.
 type ProbeNodeCacheCopyRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ArtifactUid   string                 `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
-	ContainerName string                 `protobuf:"bytes,2,opt,name=container_name,json=containerName,proto3" json:"container_name,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Local PodSnapshotContent UID of the managed copy.
+	ArtifactUid   string `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
+	ContainerName string `protobuf:"bytes,2,opt,name=container_name,json=containerName,proto3" json:"container_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1800,9 +1802,11 @@ func (x *ProbeNodeCacheCopyComplete) GetState() NodeCacheCopyState {
 }
 
 // Recover ownership and size without reading file contents.
+// A valid ownership marker with an invalid layout yields ARTIFACT_CORRUPT.
 type InspectNodeCacheCopyRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ArtifactUid   string                 `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Local PodSnapshotContent UID of the managed copy.
+	ArtifactUid   string `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1897,6 +1901,7 @@ func (x *InspectNodeCacheCopyComplete) GetSizeBytes() uint64 {
 }
 
 // Signal all registered fills before attempting cleanup for each one.
+// Committed fills retain their results for Commit retries until normal expiry.
 // Failed cleanups remain tracked. Later fills and other transfers are untouched.
 type AbortTrackedNodeCacheFillsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -2996,7 +3001,7 @@ type Response struct {
 	//	*Response_GpuRestoreComplete
 	//	*Response_Capabilities
 	//	*Response_GetArtifactMetadataComplete
-	//	*Response_FillNodeCacheComplete
+	//	*Response_NodeCacheFillStaged
 	//	*Response_DeleteNodeCacheCopyComplete
 	//	*Response_AbortTrackedNodeCacheFillsComplete
 	//	*Response_InspectNodeCacheCopyComplete
@@ -3156,10 +3161,10 @@ func (x *Response) GetGetArtifactMetadataComplete() *GetArtifactMetadataComplete
 	return nil
 }
 
-func (x *Response) GetFillNodeCacheComplete() *FillNodeCacheComplete {
+func (x *Response) GetNodeCacheFillStaged() *NodeCacheFillStaged {
 	if x != nil {
-		if x, ok := x.Result.(*Response_FillNodeCacheComplete); ok {
-			return x.FillNodeCacheComplete
+		if x, ok := x.Result.(*Response_NodeCacheFillStaged); ok {
+			return x.NodeCacheFillStaged
 		}
 	}
 	return nil
@@ -3249,8 +3254,8 @@ type Response_GetArtifactMetadataComplete struct {
 	GetArtifactMetadataComplete *GetArtifactMetadataComplete `protobuf:"bytes,20,opt,name=get_artifact_metadata_complete,json=getArtifactMetadataComplete,proto3,oneof"`
 }
 
-type Response_FillNodeCacheComplete struct {
-	FillNodeCacheComplete *FillNodeCacheComplete `protobuf:"bytes,21,opt,name=fill_node_cache_complete,json=fillNodeCacheComplete,proto3,oneof"`
+type Response_NodeCacheFillStaged struct {
+	NodeCacheFillStaged *NodeCacheFillStaged `protobuf:"bytes,21,opt,name=node_cache_fill_staged,json=nodeCacheFillStaged,proto3,oneof"`
 }
 
 type Response_DeleteNodeCacheCopyComplete struct {
@@ -3291,7 +3296,7 @@ func (*Response_Capabilities) isResponse_Result() {}
 
 func (*Response_GetArtifactMetadataComplete) isResponse_Result() {}
 
-func (*Response_FillNodeCacheComplete) isResponse_Result() {}
+func (*Response_NodeCacheFillStaged) isResponse_Result() {}
 
 func (*Response_DeleteNodeCacheCopyComplete) isResponse_Result() {}
 
@@ -3474,8 +3479,8 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\asources\x18\x02 \x03(\v2'.snapshot.pagebroker.v1.NodeCacheSourceR\asources\x12\x1d\n" +
 	"\n" +
 	"free_bytes\x18\x03 \x01(\x04R\tfreeBytes\x12>\n" +
-	"\x1btransaction_timeout_seconds\x18\x04 \x01(\rR\x19transactionTimeoutSeconds\"6\n" +
-	"\x15FillNodeCacheComplete\x12\x1d\n" +
+	"\x1btransaction_timeout_seconds\x18\x04 \x01(\rR\x19transactionTimeoutSeconds\"4\n" +
+	"\x13NodeCacheFillStaged\x12\x1d\n" +
 	"\n" +
 	"size_bytes\x18\x01 \x01(\x04R\tsizeBytes\"?\n" +
 	"\x1aDeleteNodeCacheCopyRequest\x12!\n" +
@@ -3575,7 +3580,7 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\x16NODE_CACHE_COPY_EXISTS\x10\x1eB\a\n" +
 	"\x05_codeB\n" +
 	"\n" +
-	"\b_message\"\x91\x0e\n" +
+	"\b_message\"\x8b\x0e\n" +
 	"\bResponse\x12\"\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tH\x01R\trequestId\x88\x01\x01\x12*\n" +
@@ -3591,8 +3596,8 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	" \x01(\v2#.snapshot.pagebroker.v1.GpuCompleteH\x00R\x15gpuCheckpointComplete\x12W\n" +
 	"\x14gpu_restore_complete\x18\v \x01(\v2#.snapshot.pagebroker.v1.GpuCompleteH\x00R\x12gpuRestoreComplete\x12J\n" +
 	"\fcapabilities\x18\f \x01(\v2$.snapshot.pagebroker.v1.CapabilitiesH\x00R\fcapabilities\x12z\n" +
-	"\x1eget_artifact_metadata_complete\x18\x14 \x01(\v23.snapshot.pagebroker.v1.GetArtifactMetadataCompleteH\x00R\x1bgetArtifactMetadataComplete\x12h\n" +
-	"\x18fill_node_cache_complete\x18\x15 \x01(\v2-.snapshot.pagebroker.v1.FillNodeCacheCompleteH\x00R\x15fillNodeCacheComplete\x12{\n" +
+	"\x1eget_artifact_metadata_complete\x18\x14 \x01(\v23.snapshot.pagebroker.v1.GetArtifactMetadataCompleteH\x00R\x1bgetArtifactMetadataComplete\x12b\n" +
+	"\x16node_cache_fill_staged\x18\x15 \x01(\v2+.snapshot.pagebroker.v1.NodeCacheFillStagedH\x00R\x13nodeCacheFillStaged\x12{\n" +
 	"\x1fdelete_node_cache_copy_complete\x18\x16 \x01(\v23.snapshot.pagebroker.v1.DeleteNodeCacheCopyCompleteH\x00R\x1bdeleteNodeCacheCopyComplete\x12\x91\x01\n" +
 	"'abort_tracked_node_cache_fills_complete\x18\x17 \x01(\v2:.snapshot.pagebroker.v1.AbortTrackedNodeCacheFillsCompleteH\x00R\"abortTrackedNodeCacheFillsComplete\x12~\n" +
 	" inspect_node_cache_copy_complete\x18\x18 \x01(\v24.snapshot.pagebroker.v1.InspectNodeCacheCopyCompleteH\x00R\x1cinspectNodeCacheCopyComplete\x12x\n" +
@@ -3648,7 +3653,7 @@ var file_v1_pagebroker_proto_goTypes = []any{
 	(*GetArtifactMetadataRequest)(nil),         // 19: snapshot.pagebroker.v1.GetArtifactMetadataRequest
 	(*NodeCacheSource)(nil),                    // 20: snapshot.pagebroker.v1.NodeCacheSource
 	(*FillNodeCacheRequest)(nil),               // 21: snapshot.pagebroker.v1.FillNodeCacheRequest
-	(*FillNodeCacheComplete)(nil),              // 22: snapshot.pagebroker.v1.FillNodeCacheComplete
+	(*NodeCacheFillStaged)(nil),                // 22: snapshot.pagebroker.v1.NodeCacheFillStaged
 	(*DeleteNodeCacheCopyRequest)(nil),         // 23: snapshot.pagebroker.v1.DeleteNodeCacheCopyRequest
 	(*DeleteNodeCacheCopyComplete)(nil),        // 24: snapshot.pagebroker.v1.DeleteNodeCacheCopyComplete
 	(*ProbeNodeCacheCopyRequest)(nil),          // 25: snapshot.pagebroker.v1.ProbeNodeCacheCopyRequest
@@ -3738,7 +3743,7 @@ var file_v1_pagebroker_proto_depIdxs = []int32{
 	40, // 58: snapshot.pagebroker.v1.Response.gpu_restore_complete:type_name -> snapshot.pagebroker.v1.GpuComplete
 	38, // 59: snapshot.pagebroker.v1.Response.capabilities:type_name -> snapshot.pagebroker.v1.Capabilities
 	43, // 60: snapshot.pagebroker.v1.Response.get_artifact_metadata_complete:type_name -> snapshot.pagebroker.v1.GetArtifactMetadataComplete
-	22, // 61: snapshot.pagebroker.v1.Response.fill_node_cache_complete:type_name -> snapshot.pagebroker.v1.FillNodeCacheComplete
+	22, // 61: snapshot.pagebroker.v1.Response.node_cache_fill_staged:type_name -> snapshot.pagebroker.v1.NodeCacheFillStaged
 	24, // 62: snapshot.pagebroker.v1.Response.delete_node_cache_copy_complete:type_name -> snapshot.pagebroker.v1.DeleteNodeCacheCopyComplete
 	30, // 63: snapshot.pagebroker.v1.Response.abort_tracked_node_cache_fills_complete:type_name -> snapshot.pagebroker.v1.AbortTrackedNodeCacheFillsComplete
 	28, // 64: snapshot.pagebroker.v1.Response.inspect_node_cache_copy_complete:type_name -> snapshot.pagebroker.v1.InspectNodeCacheCopyComplete
@@ -3818,7 +3823,7 @@ func file_v1_pagebroker_proto_init() {
 		(*Response_GpuRestoreComplete)(nil),
 		(*Response_Capabilities)(nil),
 		(*Response_GetArtifactMetadataComplete)(nil),
-		(*Response_FillNodeCacheComplete)(nil),
+		(*Response_NodeCacheFillStaged)(nil),
 		(*Response_DeleteNodeCacheCopyComplete)(nil),
 		(*Response_AbortTrackedNodeCacheFillsComplete)(nil),
 		(*Response_InspectNodeCacheCopyComplete)(nil),

@@ -158,7 +158,7 @@ func TestPageBrokerAdapterBoundRequests(t *testing.T) {
 				requests <- req
 				switch {
 				case req.GetFillNodeCache() != nil:
-					return &pb.Response{Result: &pb.Response_FillNodeCacheComplete{FillNodeCacheComplete: &pb.FillNodeCacheComplete{SizeBytes: 27}}}, nil
+					return &pb.Response{Result: &pb.Response_NodeCacheFillStaged{NodeCacheFillStaged: &pb.NodeCacheFillStaged{SizeBytes: 27}}}, nil
 				case req.GetCommit() != nil:
 					return &pb.Response{Result: &pb.Response_CommitComplete{CommitComplete: &pb.CommitComplete{}}}, nil
 				case req.GetAbort() != nil:
@@ -173,7 +173,7 @@ func TestPageBrokerAdapterBoundRequests(t *testing.T) {
 			resolver := adapterResolver(t, s3)
 			adapter := &PageBroker{Client: client, Resolver: resolver}
 			binding := &api.CheckpointStorageBinding{SnapshotStoreName: "source", StoreID: resolver.Source.List()[0].Status.StoreID}
-			request := FillRequest{TransactionID: "fill-id", ArtifactUID: "directory-uid", Binding: binding, Containers: []string{"main"}, Publications: []api.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "opaque-source-uid/elsewhere"}}, FreeBytes: 71, Lifetime: time.Minute}
+			request := FillRequest{TransactionID: "fill-id", ContentUID: "directory-uid", ArtifactUID: "source-uid", Binding: binding, Sources: []api.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "opaque-source-uid/elsewhere"}}, FreeBytes: 71, Lifetime: time.Minute}
 			size, err := adapter.Stage(t.Context(), request)
 			require.NoError(t, err)
 			assert.EqualValues(t, 27, size)
@@ -209,7 +209,7 @@ func TestPageBrokerAdapterSafeFailures(t *testing.T) {
 	for _, tc := range []struct {
 		code pb.Failure_Code
 		want error
-	}{{pb.Failure_UNAVAILABLE, errCacheUnavailable}, {pb.Failure_NODE_CACHE_SIZE_LIMIT, errCacheSizeLimit}, {pb.Failure_INSUFFICIENT_STORAGE, errCacheDiskFull}, {pb.Failure_NODE_CACHE_COPY_IN_USE, errCacheCopyInUse}, {pb.Failure_NODE_CACHE_COPY_EXISTS, errCacheConflict}, {pb.Failure_TRANSACTION_CONFLICT, errCacheConflict}, {pb.Failure_ACCESS_DENIED, errCacheStorageRead}, {pb.Failure_OUTCOME_UNKNOWN, errCacheUnavailable}} {
+	}{{pb.Failure_UNAVAILABLE, errCacheUnavailable}, {pb.Failure_NODE_CACHE_SIZE_LIMIT, errCacheSizeLimit}, {pb.Failure_INSUFFICIENT_STORAGE, errCacheDiskFull}, {pb.Failure_NODE_CACHE_COPY_IN_USE, errCacheCopyInUse}, {pb.Failure_NODE_CACHE_COPY_EXISTS, errCacheCopyExists}, {pb.Failure_TRANSACTION_CONFLICT, errCacheUnavailable}, {pb.Failure_ACCESS_DENIED, errCacheStorageRead}, {pb.Failure_OUTCOME_UNKNOWN, errCacheUnavailable}} {
 		t.Run(tc.code.String(), func(t *testing.T) {
 			client := cacheBrokerSocket(t, func(*pb.Request) (*pb.Response, error) {
 				return &pb.Response{Result: &pb.Response_Failure{Failure: &pb.Failure{Code: tc.code.Enum(), Message: proto.String("fake-sensitive-credentials")}}}, nil
@@ -245,7 +245,7 @@ func TestPageBrokerAdapterCancellationDuringResolution(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := adapter.Stage(ctx, FillRequest{Binding: &api.CheckpointStorageBinding{SnapshotStoreName: "source", StoreID: resolver.Source.List()[0].Status.StoreID}, Containers: []string{"main"}, Lifetime: time.Minute})
+		_, err := adapter.Stage(ctx, FillRequest{ContentUID: "uid", ArtifactUID: "uid", Binding: &api.CheckpointStorageBinding{SnapshotStoreName: "source", StoreID: resolver.Source.List()[0].Status.StoreID}, Sources: []api.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "handle"}}, Lifetime: time.Minute})
 		done <- err
 	}()
 	select {
@@ -263,7 +263,7 @@ func TestPageBrokerAdapterCancellationDuringResolution(t *testing.T) {
 }
 
 func TestPageBrokerAdapterLegacyMetadataCleanup(t *testing.T) {
-	for _, outcome := range []string{"valid", "wrong UID", "wrong store", "missing handle", "lost reply", "metadata failure", "metadata and abort failure", "abort failure", "invalid metadata and abort failure"} {
+	for _, outcome := range []string{"valid", "lost Abort reply", "wrong UID", "wrong store", "missing handle", "lost reply", "metadata failure", "metadata and abort failure", "abort failure", "invalid metadata and abort failure"} {
 		t.Run(outcome, func(t *testing.T) {
 			manifestUID := "local-uid"
 			if outcome == "wrong UID" || outcome == "invalid metadata and abort failure" {
@@ -274,9 +274,14 @@ func TestPageBrokerAdapterLegacyMetadataCleanup(t *testing.T) {
 			resolver := adapterResolver(t, false)
 			storeID, err := (storage.PVC{Namespace: "system", ClaimName: "default", BasePath: storage.PVCRoot}).StoreID()
 			require.NoError(t, err)
+			var aborts int
 			client := cacheBrokerSocket(t, func(req *pb.Request) (*pb.Response, error) {
 				requests <- req
 				if req.GetAbort() != nil {
+					aborts++
+					if outcome == "lost Abort reply" && aborts == 1 {
+						return nil, nil
+					}
 					if strings.Contains(outcome, "abort failure") {
 						return &pb.Response{Result: &pb.Response_Failure{Failure: &pb.Failure{Code: pb.Failure_UNAVAILABLE.Enum(), Message: proto.String("fake-sensitive-cleanup")}}}, nil
 					}
@@ -299,13 +304,13 @@ func TestPageBrokerAdapterLegacyMetadataCleanup(t *testing.T) {
 					}
 					return &pb.Response{Result: &pb.Response_GetArtifactMetadataComplete{GetArtifactMetadataComplete: &pb.GetArtifactMetadataComplete{ManifestDirectory: directory, Artifact: &pb.PublishedArtifact{StoreId: replyStore, ArtifactHandle: handle}}}}, nil
 				}
-				return &pb.Response{Result: &pb.Response_FillNodeCacheComplete{FillNodeCacheComplete: &pb.FillNodeCacheComplete{SizeBytes: 12}}}, nil
+				return &pb.Response{Result: &pb.Response_NodeCacheFillStaged{NodeCacheFillStaged: &pb.NodeCacheFillStaged{SizeBytes: 12}}}, nil
 			})
 			adapter := &PageBroker{Client: client, Resolver: resolver, Namespace: "system"}
 			var logs []string
 			ctx := log.IntoContext(t.Context(), funcr.New(func(_, message string) { logs = append(logs, message) }, funcr.Options{}))
-			_, err = adapter.Stage(ctx, FillRequest{TransactionID: "fill-id", ArtifactUID: "local-uid", Containers: []string{"main"}, FreeBytes: 55, Lifetime: time.Minute})
-			if outcome == "valid" {
+			_, err = adapter.Stage(ctx, FillRequest{TransactionID: "fill-id", ContentUID: "local-uid", ArtifactUID: "local-uid", Sources: []api.PublishedContainerArtifact{{ContainerName: "main"}}, FreeBytes: 55, Lifetime: time.Minute})
+			if outcome == "valid" || outcome == "lost Abort reply" {
 				require.NoError(t, err)
 			} else {
 				require.Error(t, err)
@@ -325,12 +330,18 @@ func TestPageBrokerAdapterLegacyMetadataCleanup(t *testing.T) {
 			assert.NotEqual(t, "fill-id", metadata.GetTransactionId())
 			assert.Equal(t, metadata.GetTransactionId(), abort.GetTransactionId())
 			require.NotNil(t, abort.GetAbort())
+			if outcome == "lost Abort reply" {
+				retry := cacheBrokerRequest(t, requests, "retried metadata abort")
+				require.NotNil(t, retry.GetAbort())
+				assert.Equal(t, abort.GetTransactionId(), retry.GetTransactionId())
+				assert.NotEqual(t, abort.GetRequestId(), retry.GetRequestId())
+			}
 			target := metadata.GetGetArtifactMetadata().GetTarget()
 			assert.Equal(t, storeID, target.StoreId)
 			assert.Equal(t, "local-uid", target.Artifact.ArtifactUid)
 			assert.Equal(t, "main", target.Artifact.ContainerName)
 			assert.Equal(t, "/checkpoints", target.Storage.GetFilesystem().GetDirectory())
-			if outcome == "valid" {
+			if outcome == "valid" || outcome == "lost Abort reply" {
 				fill := cacheBrokerRequest(t, requests, "fill")
 				assert.Equal(t, "fill-id", fill.GetTransactionId())
 				assert.Equal(t, "opaque-legacy-handle", fill.GetFillNodeCache().Sources[0].Artifact.ArtifactHandle)
@@ -349,7 +360,7 @@ func TestPageBrokerAdapterRefusesMissingLegacyMount(t *testing.T) {
 	resolver := adapterResolver(t, false)
 	resolver.Claims.MountPoints = func() (map[string]bool, error) { return map[string]bool{}, nil }
 	adapter := &PageBroker{Resolver: resolver, Namespace: "system"}
-	_, err := adapter.Stage(t.Context(), FillRequest{ArtifactUID: "uid", Containers: []string{"main"}, Lifetime: time.Minute})
+	_, err := adapter.Stage(t.Context(), FillRequest{ContentUID: "uid", ArtifactUID: "uid", Sources: []api.PublishedContainerArtifact{{ContainerName: "main"}}, Lifetime: time.Minute})
 	assert.ErrorIs(t, err, errCacheLegacy)
 }
 
@@ -387,7 +398,7 @@ func TestCacheWaitsForStoreSyncWithoutSpendingAnAttempt(t *testing.T) {
 		require.Equal(t, []string{"content-uid"}, h.broker.inspected())
 		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 		broker.ready.Store(true)
-		h.clock.Step(5 * time.Second)
+		h.clock.Step(time.Minute)
 		synctest.Wait()
 		require.Equal(t, []string{"clean", "stage", "commit"}, cacheOperations(h.broker))
 		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, stored))
@@ -403,8 +414,7 @@ func TestCachePassesUnboundContentToLegacyAdapter(t *testing.T) {
 	h.start()
 	call := h.call("stage")
 	assert.Nil(t, call.request.Binding)
-	assert.Empty(t, call.request.Publications)
-	assert.Equal(t, []string{"main"}, call.request.Containers)
+	assert.Equal(t, []api.PublishedContainerArtifact{{ContainerName: "main"}}, call.request.Sources)
 	h.call("commit")
 	h.status(cacheHasState(api.NodeCacheCopyReady))
 }
@@ -416,6 +426,8 @@ func TestPageBrokerFailureAttemptsThroughController(t *testing.T) {
 		state    api.NodeCacheCopyState
 	}{
 		{pb.Failure_UNAVAILABLE, 1, api.NodeCacheCopyPending},
+		{pb.Failure_TRANSACTION_CONFLICT, 1, api.NodeCacheCopyPending},
+		{pb.Failure_NODE_CACHE_COPY_EXISTS, 1, api.NodeCacheCopyPending},
 		{pb.Failure_INSUFFICIENT_STORAGE, 1, api.NodeCacheCopyPending},
 		{pb.Failure_NODE_CACHE_SIZE_LIMIT, 0, api.NodeCacheCopyFailed},
 	} {
@@ -439,6 +451,12 @@ func TestPageBrokerFailureAttemptsThroughController(t *testing.T) {
 			assert.Equal(t, tc.attempts, row.Attempts)
 			assert.NotContains(t, row.Message, "fake-sensitive")
 			h.stop()
+			assert.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
+			checks := []string{"content-uid"}
+			if tc.code == pb.Failure_NODE_CACHE_COPY_EXISTS {
+				checks = append(checks, "content-uid")
+			}
+			assert.Equal(t, checks, h.broker.inspected())
 			for len(h.events) > 0 {
 				assert.NotContains(t, (<-h.events).Message, "fake-sensitive")
 			}
@@ -480,7 +498,7 @@ func TestPageBrokerResolutionCancellationThroughController(t *testing.T) {
 	assert.Len(t, settled.Spec.Snapshots, 1)
 }
 
-func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
+func TestPageBrokerImportedFillSeparatesSourceAndDestination(t *testing.T) {
 	obj, content := cacheFixture(true)
 	content.Spec.Source = nil
 	content.Spec.Storage.SnapshotStoreName = "source"
@@ -498,6 +516,9 @@ func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
 		switch {
 		case request.GetAbortTrackedNodeCacheFills() != nil:
 			return &pb.Response{Result: &pb.Response_AbortTrackedNodeCacheFillsComplete{AbortTrackedNodeCacheFillsComplete: &pb.AbortTrackedNodeCacheFillsComplete{}}}, nil
+		case request.GetInspectNodeCacheCopy() != nil:
+			reply := &pb.InspectNodeCacheCopyComplete{State: pb.NodeCacheCopyState_ABSENT}
+			return &pb.Response{Result: &pb.Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: reply}}, nil
 		case request.GetFillNodeCache() != nil:
 			live := &api.SnapshotNodeCache{}
 			if err := h.client.Get(t.Context(), client.ObjectKey{Name: "node-a"}, live); err != nil {
@@ -508,7 +529,7 @@ func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
 			default:
 				return nil, errors.New("duplicate fill")
 			}
-			return &pb.Response{Result: &pb.Response_FillNodeCacheComplete{FillNodeCacheComplete: &pb.FillNodeCacheComplete{SizeBytes: 27}}}, nil
+			return &pb.Response{Result: &pb.Response_NodeCacheFillStaged{NodeCacheFillStaged: &pb.NodeCacheFillStaged{SizeBytes: 27}}}, nil
 		case request.GetCommit() != nil:
 			return &pb.Response{Result: &pb.Response_CommitComplete{CommitComplete: &pb.CommitComplete{}}}, nil
 		}
@@ -518,10 +539,12 @@ func TestPageBrokerImportedFillUsesPersistedPhysicalIdentity(t *testing.T) {
 	h.start()
 	ready := h.status(cacheHasState(api.NodeCacheCopyReady))
 	require.NotNil(t, cacheBrokerRequest(t, requests, "clean").GetAbortTrackedNodeCacheFills())
+	inspect := cacheBrokerRequest(t, requests, "inspect").GetInspectNodeCacheCopy()
+	require.Equal(t, "content-uid", inspect.GetArtifactUid())
 	request := cacheBrokerRequest(t, requests, "fill")
 	require.NotNil(t, request.GetFillNodeCache())
 	require.NotNil(t, cacheBrokerRequest(t, requests, "commit").GetCommit())
-	assert.Equal(t, "physical-uid", request.GetFillNodeCache().ArtifactUid)
+	assert.Equal(t, "content-uid", request.GetFillNodeCache().ArtifactUid)
 	assert.Equal(t, "artifacts/physical-uid/containers/main", request.GetFillNodeCache().Sources[0].Artifact.ArtifactHandle)
 	select {
 	case started := <-starts:
@@ -565,29 +588,24 @@ func TestPageBrokerInspectionClassifiesAccessDenial(t *testing.T) {
 		adapter := PageBroker{Client: socket}
 		_, err := adapter.Inspect(t.Context(), "uid")
 		require.ErrorIs(t, err, tc.expected)
-		_, err = adapter.Probe(t.Context(), "uid", "main")
-		require.Error(t, err)
 		require.NotContains(t, err.Error(), "private")
 	}
 }
 
 func TestPageBrokerInspectionStates(t *testing.T) {
 	for _, tc := range []struct {
-		state       pb.NodeCacheCopyState
-		full, probe CopyState
+		state pb.NodeCacheCopyState
+		full  CopyState
 	}{
-		{pb.NodeCacheCopyState_ABSENT, CopyAbsent, CopyAbsent},
-		{pb.NodeCacheCopyState_DELETION_PENDING, CopyRemoving, CopyRemoving},
-		{pb.NodeCacheCopyState_UNMANAGED, CopyBlocked, CopyUnknown},
-		{pb.NodeCacheCopyState_PRESENT, CopyUnknown, CopyPresent},
-		{pb.NodeCacheCopyState_MANAGED, CopyPresent, CopyUnknown},
-		{pb.NodeCacheCopyState(99), CopyUnknown, CopyUnknown},
+		{pb.NodeCacheCopyState_ABSENT, CopyAbsent},
+		{pb.NodeCacheCopyState_DELETION_PENDING, CopyRemoving},
+		{pb.NodeCacheCopyState_UNMANAGED, CopyBlocked},
+		{pb.NodeCacheCopyState_PRESENT, CopyUnknown},
+		{pb.NodeCacheCopyState_MANAGED, CopyPresent},
+		{pb.NodeCacheCopyState(99), CopyUnknown},
 	} {
 		t.Run(tc.state.String(), func(t *testing.T) {
 			socket := cacheBrokerSocket(t, func(req *pb.Request) (*pb.Response, error) {
-				if req.GetProbeNodeCacheCopy() != nil {
-					return &pb.Response{Result: &pb.Response_ProbeNodeCacheCopyComplete{ProbeNodeCacheCopyComplete: &pb.ProbeNodeCacheCopyComplete{State: tc.state}}}, nil
-				}
 				result := &pb.InspectNodeCacheCopyComplete{State: tc.state}
 				return &pb.Response{Result: &pb.Response_InspectNodeCacheCopyComplete{InspectNodeCacheCopyComplete: result}}, nil
 			})
@@ -595,9 +613,99 @@ func TestPageBrokerInspectionStates(t *testing.T) {
 			status, err := adapter.Inspect(t.Context(), "uid")
 			require.Equal(t, tc.full, status.State)
 			require.Equal(t, tc.full == CopyUnknown, err != nil)
-			seen, err := adapter.Probe(t.Context(), "uid", "")
-			require.Equal(t, tc.probe, seen)
-			require.Equal(t, tc.probe == CopyUnknown, err != nil)
+		})
+	}
+}
+
+func TestPageBrokerInspectionUpdatesDiscoveryAndInterruptedFills(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		code    pb.Failure_Code
+		wantRow bool
+	}{
+		{name: "corrupt", code: pb.Failure_ARTIFACT_CORRUPT, wantRow: true},
+		{name: "unmarked", wantRow: true},
+		{name: "denied", code: pb.Failure_ACCESS_DENIED},
+		{name: "unavailable", code: pb.Failure_UNAVAILABLE},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, interrupted := range []bool{false, true} {
+				name := "discovery"
+				if interrupted {
+					name = "interrupted"
+				}
+				t.Run(name, func(t *testing.T) {
+					obj, content := cacheFixture(false)
+					selected := obj.Spec.Snapshots[0]
+					witness := selected
+					witness.ContentUID, witness.ArtifactUID, witness.ContentName = "witness", "witness", "witness"
+					obj.Spec.Snapshots = append(obj.Spec.Snapshots, witness)
+					if interrupted {
+						row := cachePending(selected, nil)
+						row.State, row.ArtifactUID = api.NodeCacheCopyFilling, selected.ArtifactUID
+						obj.Status.Snapshots = []api.NodeCacheSnapshotStatus{*row}
+					}
+					refused := make(chan struct{}, 1)
+					var rejected atomic.Bool
+					h := newCacheHarness(t, obj, content, interceptor.Funcs{
+						SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, o client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+							row := cacheRow(o.(*api.SnapshotNodeCache), selected.ContentUID)
+							if interrupted && test.wantRow && row != nil && row.Attempts == 1 && !rejected.Swap(true) {
+								refused <- struct{}{}
+								return errors.New("interrupted fill status write failed")
+							}
+							return cl.SubResource(sub).Patch(ctx, o, p, opts...)
+						},
+					})
+					socket := cacheBrokerSocket(t, func(request *pb.Request) (*pb.Response, error) {
+						if request.GetAbortTrackedNodeCacheFills() != nil {
+							return &pb.Response{Result: &pb.Response_AbortTrackedNodeCacheFillsComplete{AbortTrackedNodeCacheFillsComplete: &pb.AbortTrackedNodeCacheFillsComplete{}}}, nil
+						}
+						inspect := request.GetInspectNodeCacheCopy()
+						if inspect == nil {
+							return nil, errors.New("only inspection and startup cleanup are authorized")
+						}
+						state := pb.NodeCacheCopyState_ABSENT
+						if inspect.ArtifactUid == selected.ArtifactUID {
+							if test.code != pb.Failure_UNSPECIFIED {
+								return &pb.Response{Result: &pb.Response_Failure{Failure: &pb.Failure{Code: test.code.Enum()}}}, nil
+							}
+							state = pb.NodeCacheCopyState_UNMANAGED
+						}
+						return &pb.Response{Result: &pb.Response_InspectNodeCacheCopyComplete{
+							InspectNodeCacheCopyComplete: &pb.InspectNodeCacheCopyComplete{State: state},
+						}}, nil
+					})
+					h.controller.broker = &PageBroker{Client: socket}
+					h.start()
+					if interrupted && test.wantRow {
+						select {
+						case <-refused:
+						case <-time.After(5 * time.Second):
+							t.Fatal("interrupted fill failure was not recorded")
+						}
+						h.tick(cacheRetryInterval)
+					}
+					live := h.status(func(o *api.SnapshotNodeCache) bool { return cacheRow(o, "witness") != nil })
+					row := cacheRow(live, selected.ContentUID)
+					if test.wantRow {
+						require.NotNil(t, row)
+						require.Equal(t, api.NodeCacheCopyPending, row.State)
+						if interrupted {
+							require.EqualValues(t, 1, row.Attempts)
+						} else {
+							require.Equal(t, selected.ArtifactUID, row.ArtifactUID)
+							require.Zero(t, row.Attempts)
+						}
+					} else if interrupted {
+						require.NotNil(t, row)
+						require.Equal(t, api.NodeCacheCopyFilling, row.State)
+						require.Zero(t, row.Attempts)
+					} else {
+						require.Nil(t, row)
+					}
+				})
+			}
 		})
 	}
 }

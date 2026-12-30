@@ -248,7 +248,7 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
      operator reads the default store name and the global fill limit. */}}
 {{- define "snapshot.operatorConfigChecksum" -}}
 {{- $storage := omit .Values.storage "defaultStoreName" "nodeCache" -}}
-{{- $_ := set $storage "nodeCache" (omit (.Values.storage.nodeCache | default dict) "maxStoreFills") -}}
+{{- $_ := set $storage "nodeCache" (omit (.Values.storage.nodeCache | default dict) "maxStoreFills" "fillTimeout") -}}
 {{- toYaml (dict "storage" $storage "pageBrokerS3" .Values.pageBroker.s3 "modelStreamer" .Values.pageBroker.transferEngine.modelStreamer "stagingSizeLimit" (include "snapshot.stagingSizeLimit" .)) | sha256sum -}}
 {{- end -}}
 {{- define "snapshot.modelStreamerConfigPath" -}}{{ include "snapshot.modelStreamerMountDir" . }}/model-streamer.json{{- end -}}
@@ -258,7 +258,7 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- define "snapshot.agentConfigChecksum" -}}
 {{- $cache := dict -}}
 {{- if include "snapshot.nodeCacheManaged" . -}}
-{{- $cache = dict "maxSize" .Values.storage.nodeCache.maxSize "fillTimeout" (get .Values.storage.nodeCache "fillTimeout" | default "2h") -}}
+{{- $cache = dict "maxSize" .Values.storage.nodeCache.maxSize "fillTimeout" (include "snapshot.nodeCacheFillTimeout" .) -}}
 {{- end -}}
 {{- toYaml (dict "config" .Values.config "restoreMode" .Values.pageBroker.restoreMode "nodeCache" $cache) | sha256sum -}}
 {{- end -}}
@@ -635,10 +635,27 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- $digits -}}
 {{- end -}}
 
+{{- define "snapshot.nodeCacheFillTimeout" -}}
+{{- $cache := .Values.storage.nodeCache | default dict -}}
+{{- $timeout := "2h" -}}
+{{- if hasKey $cache "fillTimeout" -}}
+{{- $timeout = $cache.fillTimeout -}}
+{{- end -}}
+{{- $timeError := "storage.nodeCache.fillTimeout must be a positive duration within uint32 seconds" -}}
+{{- if or (not (kindIs "string" $timeout)) (not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" $timeout)) -}}{{- fail $timeError -}}{{- end -}}
+{{/* dateModify uses Go's duration parser. On error it returns the epoch,
+     so the same check rejects invalid durations and zero. */}}
+{{- $epoch := mustToDate "2006-01-02Z07:00" "1970-01-01Z" -}}
+{{- $duration := (dateModify $timeout $epoch).UnixNano -}}
+{{- if or (le $duration (int64 0)) (gt $duration (int64 4294967295000000000)) -}}{{- fail $timeError -}}{{- end -}}
+{{- $timeout -}}
+{{- end -}}
+
 {{/* Managed mode requires an explicit positive size. Go startup validation
      also checks these values when the process starts. */}}
 {{- define "snapshot.nodeCacheManaged" -}}
 {{- $cache := .Values.storage.nodeCache | default dict -}}
+{{- if hasKey $cache "fillTimeout" -}}{{- $_ := include "snapshot.nodeCacheFillTimeout" . -}}{{- end -}}
 {{- if and $cache.enabled (hasKey $cache "maxSize") (ne $cache.maxSize nil) -}}
 {{- $size := $cache.maxSize | toString -}}
 {{- $sizeError := "storage.nodeCache.maxSize must be positive whole bytes within int64" -}}
@@ -667,15 +684,6 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- $bytes := include "snapshot.nodeCacheScaledNumber" $args -}}
 {{- if or (eq $bytes "0") (and (hasKey $args "factor") (eq $bytes "9223372036854775807")) -}}{{- fail $sizeError -}}{{- end -}}
-{{- $timeout := "2h" -}}
-{{- if hasKey $cache "fillTimeout" -}}{{- $timeout = $cache.fillTimeout -}}{{- end -}}
-{{- $timeError := "storage.nodeCache.fillTimeout must be a positive duration within uint32 seconds" -}}
-{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" $timeout) -}}{{- fail $timeError -}}{{- end -}}
-{{/* dateModify uses Go's duration parser. On error it returns the epoch,
-     so the same check rejects invalid durations and zero. */}}
-{{- $epoch := mustToDate "2006-01-02Z07:00" "1970-01-01Z" -}}
-{{- $duration := (dateModify $timeout $epoch).UnixNano -}}
-{{- if or (le $duration (int64 0)) (gt $duration (int64 4294967295000000000)) -}}{{- fail $timeError -}}{{- end -}}
 {{- if and (hasKey $cache "maxStoreFills") (le (int64 $cache.maxStoreFills) 0) -}}
 {{- fail "storage.nodeCache.maxStoreFills must be a positive integer" -}}
 {{- end -}}

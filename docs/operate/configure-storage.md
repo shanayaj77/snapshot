@@ -372,9 +372,9 @@ sees that the count has reached or exceeded the limit.
 
 A Ready node can receive a grant before its first status update. With a
 matching Store grant, the agent sends minute heartbeats during a fill and
-while resolving its outcome. Between retries, heartbeats require completed
-startup cleanup and store synchronization. An idle agent waiting for either
-prerequisite sends no heartbeat-only update. It still reports real changes.
+while resolving its outcome. It sends no heartbeats between attempts.
+If PageBroker cannot confirm that a transfer stopped, the agent pauses new
+cache work until cleanup succeeds. Existing ready copies remain available.
 
 `status.updatedAt` records any status write. The operator checks active grants
 each minute. Silence must exceed five minutes since the later of
@@ -383,11 +383,10 @@ grant. A real status update extends this window. The operator then delays that
 node for five minutes. An older grant without `grantedAt` expires when
 `updatedAt` is missing or more than five minutes old.
 
-If you already use managed copies with agents that send heartbeats while
-waiting, upgrade the CRDs and operator before the agents. With
-`crdUpgrade.enabled`, the operator installs the CRDs before it starts.
-Wait for the operator rollout to finish before you enable the new agents.
-To roll back, restore the agents that send waiting heartbeats first.
+When you upgrade or roll back the preview, pause new grants, let active
+fills finish and clear old sources. Install the CRDs first. Resume grants
+after the operator and agents use the same grant rules. An older agent
+can repeat a grant. An older operator can hold a slot between attempts.
 
 Create a policy after you install the cache CRDs and upgrade all components:
 
@@ -408,17 +407,23 @@ Label the intended nodes with `snapshot-cache=true`. Without a policy, Snapshot
 fills no copies. Check `kubectl get snapshotnodecaches` and inspect the object
 with the node's name. Its status lists Ready copies, bytes used and failures.
 
-When upgrading, install the CRDs first and update the operator. Before you
-update the agents, check that every entry in `spec.snapshots` has an
-`artifactUID`. The operator fills in missing values. Keep existing copies.
-The agent defers deletion if a selection has no directory UID.
+If you used a preview that shared directories across imports, withdraw the
+policies and wait for removal before upgrading. Use a fresh cache root if
+old untracked copies remain. Install the CRDs, then the operator and matching
+agent and PageBroker images. Restore policies after all agents use the new
+layout. Follow the same steps before rolling back.
 
-Each Ready row records its directory UID in `status.snapshots[].artifactUID`.
-For native content, this equals `contentUID`. Imported content can use a
-different directory UID.
+Each managed directory uses the local `contentUID`. The `artifactUID` in
+selection and status identifies the source checkpoint. Imports with the same
+store and artifact handles share one content and one copy. Distinct local
+content UIDs use separate copies and count separately toward `maxSize`.
+
 `CopyReady`, `CopyFailed`, `CopyRemoved` and `CopyMissing` Events name the result.
-A transient fill failure retries after 1 minute, then 5 minutes, up to three
-attempts. `SizeLimit` spends no attempt and clears when space becomes available.
+After a failure the operator frees the slot and puts the node at the end
+of the queue. It checks waiting nodes on changes and once a minute.
+The same copy needs a new grant. It waits at least one minute after the
+first failure and five minutes after the second. A third failure stops retries.
+`SizeLimit` spends no attempt and clears when space becomes available.
 For `Missing` or `RetriesExhausted`, delete the node's `SnapshotNodeCache` object:
 
 ```bash
@@ -428,7 +433,7 @@ kubectl delete snapshotnodecache <node-name>
 This cancels a running fill and resets attempts for all copies on that node.
 If a policy still selects the node, the coordinator recreates the object.
 For each selected copy, the agent asks PageBroker to check the directory
-under its artifact UID for the ownership marker and count its bytes.
+under its local content UID for the ownership marker and count its bytes.
 Restore checks the manifest before it uses the copy.
 A published copy that no policy selects can stay on disk after the reset.
 Snapshot does not count it toward the cache limit.
@@ -442,13 +447,13 @@ To clear managed copies, delete the policies and wait for removal before
 you disable the cache or unset `maxSize`. Either setting stops cleanup and
 leaves the remaining files on disk.
 
-If another selected copy uses the same directory, Snapshot removes only the
-withdrawn status row and keeps the directory.
-Snapshot does not evict copies to admit another. During removal, new restores
-fall back to the store. A restore that already chose the copy can fail and must
-be retried. If a Ready copy is confirmed absent during restore, the agent writes
-`Failed/Missing`, releases its accounted bytes and uses the store. Do not delete
-selected copies by hand.
+Snapshot does not evict copies to admit another. Once the agent observes
+withdrawal, new restores use the snapshot store. PageBroker protects readers
+that already hold the copy. A restore can fail between selecting the local
+path and acquiring that protection. Retry the restore if this occurs.
+If a restore confirms a Ready copy is absent, the agent writes
+`Failed/Missing`, releases its accounted bytes, and uses the snapshot store.
+Do not delete selected copies by hand.
 
 If the cache object changes during a deletion, Snapshot excludes the copy
 until it can confirm the result of the deletion.
@@ -461,7 +466,10 @@ At startup, PageBroker makes one pass over `.fill/` and `.delete/` on a
 writable cache. It removes unfinished fills and detached copies, even if
 their manifests are gone. It leaves published copies under `artifacts/`
 in place. A slow filesystem can delay startup. PageBroker logs cleanup
-errors and continues. Leftover files can use space until the next restart.
+errors and continues. Files left in `.delete/` use disk space and block
+new fills for the same directory UID. If cleanup fails, check the PageBroker
+logs and verify that the cache is writable. Restart PageBroker to retry
+cleanup.
 
 These recovery rules cover process restarts, not sudden loss of node power.
 Snapshot leaves unverifiable trees under `artifacts/` untouched. Verify their

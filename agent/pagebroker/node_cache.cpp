@@ -32,6 +32,8 @@ namespace {
 // Holds fills in progress and temporary entries awaiting cleanup.
 constexpr char kNodeCacheFillDirectory[] = ".fill";
 constexpr char kNodeCacheDeleteDirectory[] = ".delete";
+constexpr char kManagedCopyMarker[] = ".snapshot-managed";
+
 bool
 NodeCacheDirectoryExists(const Path& directory)
 {
@@ -89,19 +91,6 @@ NodeCache::ValidateFill(const v1::FillNodeCacheRequest& fill)
   return store_kind;
 }
 
-Failure::Code
-NodeCache::FailureCode(const std::exception& error)
-{
-  const auto* system_error = dynamic_cast<const std::system_error*>(&error);
-  if (system_error && system_error->code() == std::errc::no_space_on_device)
-    return Failure::INSUFFICIENT_STORAGE;
-  // A cleanup, an Abort or a shutdown stopped the fill. The caller can retry it.
-  const auto* stopped = dynamic_cast<const CancellationError*>(&error);
-  if (stopped && stopped->reason != CancellationError::Reason::DEADLINE_EXCEEDED)
-    return Failure::UNAVAILABLE;
-  return TransferFailureCode(error);
-}
-
 void
 NodeCache::StageFill(PreparedFill prepared, const TransferEngine& engine,
     Transaction& transaction, const Path& fill_directory) const
@@ -127,6 +116,7 @@ NodeCache::StageFill(PreparedFill prepared, const TransferEngine& engine,
   fs::create_directory(container_root);
   for (auto& source : prepared.sources) {
     cancellation.ThrowIfCancelled();
+    source.publication.sync_files = true;
     engine.StageRestore(std::move(source.publication), container_root / source.container_name, cancellation);
     source.reader.reset();
   }
@@ -137,18 +127,18 @@ NodeCache::StageFill(PreparedFill prepared, const TransferEngine& engine,
       O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, S_IRUSR));
   if (marker.get() < 0)
     throw std::system_error(errno, std::generic_category(), "mark managed node cache copy");
-  filesystem_storage::SyncFilesystem(fill_directory);
   cancellation.ThrowIfCancelled();
 }
 
 void
 NodeCache::PublishFill(Transaction& transaction, const NodeCacheFillDescriptor& fill)
 {
-  filesystem_storage::EnsureDirectory(fill.final_directory.parent_path(), fs::perms::owner_all);
+  const auto final_directory = CopyDirectory(fill.artifact_uid);
+  filesystem_storage::EnsureDirectory(final_directory.parent_path(), fs::perms::owner_all);
   transaction.cancellation().ThrowIfCancelled();
-  CheckNoDetachedCopy(fill.final_directory.filename().string());
+  CheckNoDetachedCopy(fill.artifact_uid);
   transaction.cancellation().ThrowIfCancelled();
-  transaction.RenameStaging(fill.fill_directory, fill.final_directory);
+  transaction.RenameStaging(fill.fill_directory, final_directory);
 }
 
 namespace {
@@ -168,8 +158,10 @@ InspectionResult(v1::NodeCacheCopyState state)
 int
 Checked(int value, const char* operation)
 {
-  if (value < 0)
-    throw std::system_error(errno, std::generic_category(), operation);
+  if (value < 0) {
+    const int error = errno;
+    throw std::system_error(error, std::generic_category(), operation);
+  }
   return value;
 }
 
@@ -263,6 +255,49 @@ OpenCacheRoot(const Path& root)
   return FileDescriptor(Checked(fd, "open node cache root"));
 }
 
+struct PublishedCopy {
+  PublishedCopy(const Path& root, const std::string& uid)
+      : artifacts(OpenChild(OpenCacheRoot(root).get(), kArtifactsDirectory)),
+        directory(OpenChild(artifacts.get(), uid.c_str())) {}
+
+  FileDescriptor artifacts;
+  FileDescriptor directory;
+};
+
+Inspection
+InspectPublishedCopy(const Path& root, const std::string& uid, const CheckCancelled& check)
+{
+  const PublishedCopy copy(root, uid);
+  bool marked = false;
+  try {
+    // An unexpected entry can appear before the ownership marker.
+    bool invalid_layout = false;
+    VisitEntries(copy.directory.get(), check, [&](std::string_view entry, const struct stat& info) {
+      if (entry == kManagedCopyMarker && S_ISREG(info.st_mode) && info.st_size == 0)
+        marked = true;
+      else if (entry != kContainersDirectory || !S_ISDIR(info.st_mode))
+        invalid_layout = true;
+    });
+    if (!marked)
+      return InspectionResult(v1::UNMANAGED);
+    if (invalid_layout)
+      throw InvalidLayout{};
+    auto result = InspectionResult(v1::MANAGED);
+    result.set_size_bytes(InspectContainers(copy.directory.get(), uid, check));
+    return result;
+  } catch (const std::system_error& error) {
+    if (error.code() == std::errc::no_such_file_or_directory) {
+      // If the copy itself vanished, let InspectCopy report ABSENT.
+      StatEntry(copy.artifacts.get(), uid.c_str());
+    } else if (error.code() != std::errc::not_a_directory && error.code() != std::errc::too_many_symbolic_link_levels) {
+      throw;
+    }
+    if (marked)
+      throw InvalidLayout{};
+    return InspectionResult(v1::UNMANAGED);
+  }
+}
+
 [[noreturn]] void
 ReportInspectionFailure(const std::system_error& error)
 {
@@ -281,16 +316,12 @@ NodeCache::ProbeCopy(const std::string& uid, const std::string& name)
   if (!name.empty())
     filesystem_storage::ValidateArtifactIdentity(uid, name);
 
-  std::unique_lock slot(inspection_slot_, std::try_to_lock);
-  if (!slot)
-    throw TransferError(Failure::UNAVAILABLE, "node cache inspection busy");
   try {
     if (HasDetachedCopy(uid))
       return v1::DELETION_PENDING;
-    const auto artifacts = OpenChild(OpenCacheRoot(root_).get(), kArtifactsDirectory);
-    const auto copy = OpenChild(artifacts.get(), uid.c_str());
+    const PublishedCopy copy(root_, uid);
     if (!name.empty()) {
-      const auto containers = OpenChild(copy.get(), kContainersDirectory);
+      const auto containers = OpenChild(copy.directory.get(), kContainersDirectory);
       OpenChild(containers.get(), name.c_str());
     }
     return v1::PRESENT;
@@ -306,38 +337,14 @@ NodeCache::InspectCopy(const std::string& uid, const CheckCancelled& check)
 {
   if (!enabled() || !IsSafePathComponent(uid))
     throw std::invalid_argument("invalid node cache inspection");
-  std::unique_lock slot(inspection_slot_, std::try_to_lock);
-  if (!slot)
-    throw TransferError(Failure::UNAVAILABLE, "node cache inspection busy");
   check();
   try {
     if (HasDetachedCopy(uid))
       return InspectionResult(v1::DELETION_PENDING);
     check();
-    const auto artifacts = OpenChild(OpenCacheRoot(root_).get(), kArtifactsDirectory);
-    const auto copy = OpenChild(artifacts.get(), uid.c_str());
-    // An absent child is an incomplete layout unless the copy itself vanished.
-    try {
-      bool marked = false;
-      VisitEntries(copy.get(), check, [&](std::string_view entry, const struct stat& info) {
-        if (entry == kManagedCopyMarker && S_ISREG(info.st_mode) && info.st_size == 0)
-          marked = true;
-        else if (entry != kContainersDirectory || !S_ISDIR(info.st_mode))
-          throw InvalidLayout{};
-      });
-      if (!marked)
-        return InspectionResult(v1::UNMANAGED);
-      auto result = InspectionResult(v1::MANAGED);
-      result.set_size_bytes(InspectContainers(copy.get(), uid, check));
-      return result;
-    } catch (const std::system_error& error) {
-      if (error.code() != std::errc::no_such_file_or_directory)
-        throw;
-      StatEntry(artifacts.get(), uid.c_str());
-      return InspectionResult(v1::UNMANAGED);
-    }
+    return InspectPublishedCopy(root_, uid, check);
   } catch (const InvalidLayout&) {
-    return InspectionResult(v1::UNMANAGED);
+    throw TransferError(Failure::ARTIFACT_CORRUPT, "invalid managed node cache copy layout");
   } catch (const std::system_error& error) {
     if (error.code() == std::errc::no_such_file_or_directory) {
       check();

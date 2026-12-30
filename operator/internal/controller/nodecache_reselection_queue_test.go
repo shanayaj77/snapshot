@@ -68,7 +68,7 @@ func TestSnapshotNodeCacheStaleSelectionRetriesWithTheCurrentGrant(t *testing.T)
 			} else {
 				current.Spec.Source = nil
 				if source == "c2" {
-					current.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: "uid-c2", From: snapshotv1alpha1.NodeCacheSourceFromStore}
+					current.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: "uid-c2", From: snapshotv1alpha1.NodeCacheSourceFromStore}
 				}
 				require.NoError(t, cl.Update(ctx, current))
 			}

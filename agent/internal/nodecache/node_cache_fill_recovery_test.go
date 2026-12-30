@@ -129,8 +129,13 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 		return errors.New("commit response lost")
 	}
 	var allowDelete atomic.Bool
+	busyReader := make(chan struct{}, 1)
 	h.broker.delete = func(context.Context, string) error {
 		if !allowDelete.Load() {
+			select {
+			case busyReader <- struct{}{}:
+			default:
+			}
 			return errCacheCopyInUse
 		}
 		return nil
@@ -157,6 +162,11 @@ func TestCacheLostCommitRecoversWithoutSourceMetadata(t *testing.T) {
 	}
 	assert.Equal(t, []string{"clean", "stage", "commit", "abort"}, operations)
 	h.restoreMiss("the copy on this node is being removed")
+	select {
+	case <-busyReader:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Delete did not observe the busy reader")
+	}
 	allowDelete.Store(true)
 	h.retryCall("delete")
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "content-uid") == nil })
@@ -168,6 +178,7 @@ func TestCacheLostCommitTrustsPublishedDirectory(t *testing.T) {
 	content.Spec.Source.PodRef.Containers = []string{"main", "second"}
 	content.Status.Storage.Artifacts = append(content.Status.Storage.Artifacts, snapshotv1alpha1.PublishedContainerArtifact{ContainerName: "second", ArtifactHandle: "second-handle"})
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	sourceDeleted := make(chan error, 1)
 	h.broker.commit = func(context.Context, string) error {
 		path, err := nsmount.ResolveArtifactPath(h.broker.basePath, "content-uid", "main")
 		if err != nil {
@@ -182,10 +193,18 @@ func TestCacheLostCommitTrustsPublishedDirectory(t *testing.T) {
 		if err = markManagedCopy(path); err != nil {
 			return err
 		}
+		// The source can disappear before the controller receives the result.
+		sourceDeleted <- h.client.Delete(h.queryContext, content)
 		return errors.New("reply lost")
 	}
 	h.start()
 	h.call("abort")
+	select {
+	case err := <-sourceDeleted:
+		require.NoError(t, err)
+	default:
+		t.Fatal("Commit did not publish the copy")
+	}
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 	assert.Positive(t, ready.Status.Used.Value())
 	assert.Zero(t, cacheRow(ready, "content-uid").Attempts)
@@ -197,9 +216,9 @@ func TestCacheLostCommitTrustsPublishedDirectory(t *testing.T) {
 func addPublicationWitness(t *testing.T, h *cacheHarness) {
 	t.Helper()
 	_, content := cacheFixture(false)
-	content.Spec.Source.PodRef.Containers = nil
 	content.Name = "publication-witness"
-	content.UID = "publication-witness"
+	// Witness the content read without counting this directory as Ready.
+	content.UID = "different-publication-witness"
 	require.NoError(t, h.client.Create(context.Background(), content))
 	writeManagedCopy(t, h.broker.basePath, "publication-witness", "publication-witness", "witness")
 	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
@@ -292,7 +311,7 @@ func TestCacheUnreadablePublicationRetainsOwnership(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/deleted-%t", kind, deleted), func(t *testing.T) {
 				h, restore := unreadableCachePublication(t, kind, deleted)
 				restore()
-				h.tick(5 * time.Second)
+				h.tick(time.Minute)
 				h.event(eventCopyReady)
 				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving))
 				assert.Positive(t, ready.Status.Used.Value())
@@ -309,17 +328,40 @@ func TestCacheUnreadablePublicationRetainsOwnership(t *testing.T) {
 	}
 }
 
-func TestCacheSourceErrorRecoversVerifiedDestination(t *testing.T) {
-	for _, cause := range []error{errCacheStorageRead, errCacheLegacy} {
+func TestCacheDiscoversVerifiedDestinationBeforeStage(t *testing.T) {
+	obj, content := cacheFixture(true)
+	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+	writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
+	h.start()
+	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
+	require.Positive(t, ready.Status.Used.Value())
+	require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+	require.Equal(t, []string{"content-uid"}, h.broker.inspected())
+}
+
+func TestCacheStageErrorsAbortWithoutAnotherInspection(t *testing.T) {
+	for _, cause := range []error{errCacheUnavailable, errCacheStorageRead, errCacheLegacy} {
 		t.Run(cause.Error(), func(t *testing.T) {
-			obj, content := cacheFixture(true)
-			h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-			writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
-			h.broker.stage = func(context.Context, FillRequest) (uint64, error) { return 0, cause }
-			h.start()
-			ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
-			require.Positive(t, ready.Status.Used.Value())
-			require.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(true)
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+				var checksAtStage int
+				h.broker.stage = func(context.Context, FillRequest) (uint64, error) {
+					checksAtStage = len(h.broker.inspected())
+					return 0, cause
+				}
+				h.start()
+				h.call("abort")
+				synctest.Wait()
+				row := cacheRow(readNodeCache(t, h), "content-uid")
+				require.NotNil(t, row)
+				require.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, row.State)
+				require.EqualValues(t, 1, row.Attempts)
+				require.Equal(t, cause.Error(), row.Message)
+				require.Equal(t, 1, checksAtStage)
+				require.Equal(t, []string{"content-uid"}, h.broker.inspected())
+				require.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
+			})
 		})
 	}
 }
@@ -374,7 +416,7 @@ func TestCacheKeptCancellationDoesNotChangeANewerFill(t *testing.T) {
 		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, 0) })
 		synctest.Wait()
 
-		// Make a heartbeat due and keep it due: writes fail while A still runs.
+		// Advance time while A is still running.
 		outage.Store(true)
 		h.clock.Step(2 * time.Minute)
 		synctest.Wait()
@@ -389,7 +431,14 @@ func TestCacheKeptCancellationDoesNotChangeANewerFill(t *testing.T) {
 		// Retry after the lost reply.
 		h.clock.Step(time.Second)
 		synctest.Wait()
-		require.EqualValues(t, 2, stages.Load(), "fill B is not in Stage")
+		// B's claim was persisted but Stage never started. Only a new grant can run.
+		require.EqualValues(t, 1, stages.Load())
+		live := readNodeCache(t, h)
+		require.Equal(t, live.Spec.Source.GrantUID, live.Status.LastGrantUID)
+		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyPending)(live))
+		h.grant(0)
+		synctest.Wait()
+		require.EqualValues(t, 2, stages.Load())
 		during := cacheRow(readNodeCache(t, h), "content-uid")
 		require.NotNil(t, during)
 		assert.Equal(t, snapshotv1alpha1.NodeCacheCopyFilling, during.State, "fill B runs under a row that is not Filling")
@@ -403,7 +452,7 @@ func TestCacheKeptCancellationDoesNotChangeANewerFill(t *testing.T) {
 		final := cacheRow(readNodeCache(t, h), "content-uid")
 		require.NotNil(t, final)
 		assert.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, final.State)
-		assert.EqualValues(t, 2, stages.Load(), "the copy that fill B published was downloaded again")
+		assert.EqualValues(t, 2, stages.Load(), "the published copy was downloaded again")
 	})
 }
 
@@ -449,6 +498,40 @@ func TestCacheWithdrawalSurvivesLostStartReplyAndFailedCancellationWrite(t *test
 	})
 }
 
+func TestCacheDelayedInspectionKeepsCommitFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		pending := cachePending(obj.Spec.Snapshots[0], nil)
+		pending.Attempts = 1
+		obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*pending}
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		h.broker.commit = func(context.Context, string) error { return context.DeadlineExceeded }
+		var available atomic.Bool
+		h.broker.inspect = func(context.Context, string) (CopyStatus, error) {
+			if !available.Load() {
+				return CopyStatus{}, errCacheUnavailable
+			}
+			return CopyStatus{State: CopyAbsent}, nil
+		}
+		h.start()
+		failed := h.call("commit").at
+		synctest.Wait()
+		require.Equal(t, []string{"content-uid"}, h.broker.inspected())
+		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyFilling)(readNodeCache(t, h)))
+
+		available.Store(true)
+		h.tick(time.Minute)
+		synctest.Wait()
+		row := cacheRow(readNodeCache(t, h), "content-uid")
+		require.NotNil(t, row)
+		require.EqualValues(t, 2, row.Attempts)
+		require.Equal(t, context.DeadlineExceeded.Error(), row.Message)
+		require.NotNil(t, row.LastFailureTime)
+		require.True(t, row.LastFailureTime.Time.Equal(failed))
+		require.Equal(t, []string{"clean", "stage", "commit", "abort"}, cacheOperations(h.broker))
+	})
+}
+
 func TestCacheFailedFillKeepsItsFailureTimeAfterAFailedWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(true)
@@ -479,7 +562,8 @@ func TestCacheFailedFillKeepsItsFailureTimeAfterAFailedWrite(t *testing.T) {
 		h.tick(29 * time.Second)
 		synctest.Wait()
 		require.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
-		h.tick(time.Second)
+		h.clock.Step(time.Second)
+		h.grant(0)
 		synctest.Wait()
 		require.EqualValues(t, 2, cacheRow(readNodeCache(t, h), "content-uid").Attempts)
 	})
@@ -530,7 +614,7 @@ func TestCacheWithdrawalDuringUncertainCommit(t *testing.T) {
 				h.call("commit")
 				h.edit(withdrawCacheGrant)
 				synctest.Wait()
-				h.tick(cacheProbeRetryInterval)
+				h.tick(time.Minute)
 				synctest.Wait()
 				require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyFilling)(readNodeCache(t, h)))
 				if tc.replace {
@@ -547,7 +631,7 @@ func TestCacheWithdrawalDuringUncertainCommit(t *testing.T) {
 				}
 				reject.Store(true)
 				resolved.Store(true)
-				h.tick(cacheProbeRetryInterval)
+				h.tick(time.Minute)
 				synctest.Wait()
 				require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyFilling)(readNodeCache(t, h)))
 				reject.Store(false)
@@ -634,8 +718,17 @@ func TestNodeCacheLostStartAndReadyResponses(t *testing.T) {
 		h.call("clean")
 		synctest.Wait()
 		require.True(t, lost[snapshotv1alpha1.NodeCacheCopyFilling])
-		// Advance past the lost start reply and let the worker publish.
-		h.clock.Step(time.Second)
+		// Lose the cancellation reply as well. Neither write may start Stage.
+		for range 2 {
+			h.clock.Step(time.Second)
+			synctest.Wait()
+		}
+		live := readNodeCache(t, h)
+		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyPending)(live))
+		require.Zero(t, cacheRow(live, "content-uid").Attempts)
+		require.Equal(t, obj.Spec.Source.GrantUID, live.Status.LastGrantUID)
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+		h.grant(0)
 		synctest.Wait()
 		require.True(t, lost[snapshotv1alpha1.NodeCacheCopyReady])
 		ready := readNodeCache(t, h)
@@ -767,7 +860,7 @@ func TestNodeCacheConflictRecoversPublicationAndEmitsReady(t *testing.T) {
 		if err = markManagedCopy(path); err != nil {
 			return 0, err
 		}
-		return 0, errCacheConflict
+		return 0, errCacheCopyExists
 	}
 	h.start()
 	h.call("abort")

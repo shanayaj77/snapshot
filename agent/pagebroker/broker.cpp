@@ -54,6 +54,21 @@ Fail(const Request& request, Failure::Code code, const std::string& message)
   return response;
 }
 
+// A cache fill reports a full cache disk as INSUFFICIENT_STORAGE, so that
+// the agent can tell it from a storage failure. Restores keep STORAGE_ERROR.
+Failure::Code
+NodeCacheFillFailureCode(const std::exception& error)
+{
+  const auto* system_error = dynamic_cast<const std::system_error*>(&error);
+  if (system_error && system_error->code() == std::errc::no_space_on_device)
+    return Failure::INSUFFICIENT_STORAGE;
+  // A cleanup, an Abort or a shutdown stopped the fill. The caller can retry it.
+  const auto* stopped = dynamic_cast<const CancellationError*>(&error);
+  if (stopped && stopped->reason != CancellationError::Reason::DEADLINE_EXCEEDED)
+    return Failure::UNAVAILABLE;
+  return TransferFailureCode(error);
+}
+
 // Builds the descriptor of a reply, without the S3 store and its credentials.
 PublishedArtifact
 ReplyDescriptor(const PublishedArtifact& artifact)
@@ -365,7 +380,7 @@ Broker::ReapExpiredTransactions(std::chrono::steady_clock::time_point now)
     std::unique_lock transaction_lock(transaction->mutex(), std::try_to_lock);
     if (!transaction_lock.owns_lock())
       continue;
-    if (transaction->state() == Transaction::State::COMMITTED || transaction->state() == Transaction::State::ABORTED) {
+    if (transaction->IsTerminal()) {
       // Retry missed retention and failed cleanup even without new requests.
       std::error_code error;
       transaction->CleanupTransfer(error);
@@ -731,7 +746,6 @@ Broker::FillNodeCache(const Request& request)
   const bool is_s3 = NodeCache::ValidateFill(fill) == StorageBackend::kS3;
 
   const Path fill_directory = node_cache_.FillDirectory(fill.artifact_uid(), request.transaction_id());
-  const Path final_directory = node_cache_.CopyDirectory(fill.artifact_uid());
   auto transaction = CreateOrGetTransaction(request.transaction_id(), Transaction::Kind::NodeCacheFill);
   // Hold the transaction lock throughout staging to prevent concurrent
   // commit or cleanup. Abort signals cancellation before acquiring this lock.
@@ -755,13 +769,13 @@ Broker::FillNodeCache(const Request& request)
     node_cache_.StageFill(std::move(prepared), engine, *transaction, fill_directory);
 
     auto response = Reply(request);
-    response.mutable_fill_node_cache_complete()->set_size_bytes(size_bytes);
-    transaction->set_descriptor(NodeCacheFillDescriptor{fill_directory, final_directory});
+    response.mutable_node_cache_fill_staged()->set_size_bytes(size_bytes);
+    transaction->set_descriptor(NodeCacheFillDescriptor{fill_directory, fill.artifact_uid()});
     transaction->set_state(Transaction::State::STAGED);
     return response;
   }
   catch (const std::exception& error) {
-    const auto code = NodeCache::FailureCode(error);
+    const auto code = NodeCacheFillFailureCode(error);
     // Map invalid arguments to INVALID_REQUEST until the transaction owns
     // the fill directory. After that, report STORAGE_ERROR and abort staging.
     if (!transaction->OwnsDirectory(fill_directory)) {
@@ -804,8 +818,10 @@ Broker::AbortTrackedNodeCacheFills(const Request& request)
   bool pending = false;
   for (const auto& [id, transaction] : fills) {
     std::unique_lock lock(transaction->mutex());
+    if (transaction->state() == Transaction::State::COMMITTED)
+      continue;
     std::error_code error;
-    if (transaction->state() == Transaction::State::COMMITTED || transaction->state() == Transaction::State::ABORTED)
+    if (transaction->IsTerminal())
       transaction->CleanupTransfer(error);
     else if (!TryAbortTransactionLocked(*transaction, lock, AbortWait::NoWait, error) && !error) {
       pending = true;
@@ -1039,15 +1055,15 @@ Broker::Commit(const Request& request)
   if (const auto* fill = std::get_if<NodeCacheFillDescriptor>(&transaction->descriptor())) {
     // A process crash leaves the complete copy staged or published.
     try {
-      auto publication = cache_access_.AcquirePublish(fill->final_directory.filename().string());
+      auto publication = cache_access_.AcquirePublish(fill->artifact_uid);
       node_cache_.PublishFill(*transaction, *fill);
     }
     catch (const std::exception& error) {
-      return Fail(request, NodeCache::FailureCode(error), error.what());
+      return Fail(request, NodeCacheFillFailureCode(error), error.what());
     }
-    // RenameStaging dropped the path. Only the S3 reservation can remain.
-    std::error_code ignored;
-    transaction->CleanupTransfer(ignored);
+    // After the rename, cleanup only releases the S3 slot, if any.
+    std::error_code cleanup_error;
+    transaction->CleanupTransfer(cleanup_error);
     (void)transaction->TryClearDescriptor();
     transaction->set_state(Transaction::State::COMMITTED);
     return CommitSucceeded(request);

@@ -123,7 +123,7 @@ func TestDirectoryAbsentChecksAncestors(t *testing.T) {
 				require.NoError(t, os.Chmod(parent, 0))
 				t.Cleanup(func() { require.NoError(t, os.Chmod(parent, 0o700)) })
 			}
-			absent, err := localcopy.DirectoryAbsent(path)
+			absent, err := testutil.DirectoryAbsent(path)
 			switch mode {
 			case "absent":
 				assert.True(t, absent)
@@ -143,16 +143,14 @@ func TestDirectoryAbsentChecksAncestors(t *testing.T) {
 }
 
 type observedAccess struct {
-	decision   localcopy.Decision
-	reports    []localcopy.Decision
-	containers []string
-	lookups    int
+	decision localcopy.Decision
+	reports  []localcopy.Decision
+	lookups  int
 }
 
 func (a *observedAccess) Lookup(string) localcopy.Decision { a.lookups++; return a.decision }
-func (a *observedAccess) ReportMissing(d localcopy.Decision, c string) {
+func (a *observedAccess) ReportMissing(d localcopy.Decision) {
 	a.reports = append(a.reports, d)
-	a.containers = append(a.containers, c)
 }
 
 func TestManagedLocalCopyReportsOnlyConfirmedReadyMiss(t *testing.T) {
@@ -195,7 +193,6 @@ func TestManagedLocalCopyReportsOnlyConfirmedReadyMiss(t *testing.T) {
 			}
 			if mode == "ready missing" {
 				assert.Equal(t, []localcopy.Decision{access.decision}, access.reports)
-				assert.Equal(t, []string{"main"}, access.containers)
 			} else {
 				assert.Empty(t, access.reports)
 			}

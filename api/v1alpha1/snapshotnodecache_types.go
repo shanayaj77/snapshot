@@ -100,7 +100,7 @@ type NodeCacheSnapshot struct {
 	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
 
-	// ContentUID is the UID of the PodSnapshotContent.
+	// ContentUID identifies the local PodSnapshotContent and its managed directory.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=36
 	ContentUID string `json:"contentUID"`
@@ -110,7 +110,7 @@ type NodeCacheSnapshot struct {
 	// +kubebuilder:validation:MaxLength=253
 	ContentName string `json:"contentName"`
 
-	// ArtifactUID identifies the directory of the copy. Imports use the UID
+	// ArtifactUID identifies the source checkpoint. Imports use the UID
 	// in their artifact handle. Native copies use the content UID.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=256
@@ -134,6 +134,12 @@ type NodeCacheSnapshot struct {
 
 // NodeCacheSource grants permission to fill one copy.
 type NodeCacheSource struct {
+	// GrantUID identifies one authorized fill attempt. Each retry gets a new UID.
+	// +optional
+	// +kubebuilder:validation:MaxLength=36
+	// +kubebuilder:validation:Pattern="^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+	GrantUID string `json:"grantUID,omitempty"`
+
 	// ContentUID identifies the selected copy to fill.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=36
@@ -149,6 +155,12 @@ type NodeCacheSource struct {
 
 // SnapshotNodeCacheStatus reports the copies of one node.
 type SnapshotNodeCacheStatus struct {
+	// LastGrantUID identifies the last incoming grant the agent claimed or completed.
+	// +optional
+	// +kubebuilder:validation:MaxLength=36
+	// +kubebuilder:validation:Pattern="^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+	LastGrantUID string `json:"lastGrantUID,omitempty"`
+
 	// UpdatedAt is when the node last wrote the status.
 	// +optional
 	UpdatedAt *metav1.Time `json:"updatedAt,omitempty"`
@@ -182,15 +194,13 @@ type NodeCacheSnapshotStatus struct {
 	// +optional
 	Name string `json:"name,omitempty"`
 
-	// ContentUID is the UID of the PodSnapshotContent.
+	// ContentUID identifies the local PodSnapshotContent and its managed directory.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=36
 	ContentUID string `json:"contentUID"`
 
-	// ArtifactUID optionally names the physical directory of the copy. Native
-	// copies use contentUID and imports use the artifact handle UID. Pending can
-	// name a directory checked before the first fill. Filling, Ready, Removing,
-	// and Failed/Missing record the directory of the copy.
+	// ArtifactUID identifies the source checked before the first fill or used
+	// for the copy. ContentUID names the local directory, even for imports.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=256
 	// +optional

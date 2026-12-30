@@ -189,7 +189,8 @@ type restoreArtifact struct {
 	// PublishedArtifact is set only for bound content, read from status.
 	PublishedArtifact *pagebroker.PublishedArtifact
 	// NodeCache is set when Path is a checkpoint copy in the node cache.
-	NodeCache bool
+	NodeCache       bool
+	CacheContentUID string
 	// NodeCacheMiss says why a node with the cache enabled restores from the
 	// snapshot store instead. Empty when NodeCache is set or the cache is off.
 	NodeCacheMiss string
@@ -1609,6 +1610,7 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 	req := executor.RestoreRequest{
 		ContentUID:                  op.artifact.ContentUID,
 		BasePath:                    op.artifact.BasePath,
+		CacheContentUID:             op.artifact.CacheContentUID,
 		ContainerID:                 op.containerID,
 		StartedAt:                   op.startedAt,
 		PodName:                     op.pod.Name,

@@ -189,12 +189,12 @@ func fillFinished(before, after *api.SnapshotNodeCache) bool {
 }
 
 // schedulingChanged reports whether the update can change a fill decision. It ignores
-// storage totals, retry details and heartbeats.
+// storage totals and heartbeats.
 func schedulingChanged(before, after *api.SnapshotNodeCache) bool {
 	sameCopy := func(a, b api.NodeCacheSnapshotStatus) bool {
-		return a.ContentUID == b.ContentUID && a.State == b.State
+		return a.ContentUID == b.ContentUID && a.State == b.State && a.Attempts == b.Attempts && a.LastFailureTime.Equal(b.LastFailureTime)
 	}
-	return !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) ||
+	return before.Status.LastGrantUID != after.Status.LastGrantUID || !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) ||
 		!slices.EqualFunc(before.Status.Snapshots, after.Status.Snapshots, sameCopy)
 }
 
@@ -214,13 +214,13 @@ func (r *SnapshotNodeCacheReconciler) onPolicyChange(ctx context.Context, before
 	return r.enqueueMatchingNodes(ctx, selectors, q)
 }
 
-// Log a bad directory once when the content changes, even if many nodes select it.
+// Log an invalid source once when the content changes, even if many nodes select it.
 func logUnresolvedImport(ctx context.Context, content *api.PodSnapshotContent) {
 	if content == nil || !content.IsImported() || !content.DeletionTimestamp.IsZero() || !api.IsPodSnapshotContentSucceeded(content) {
 		return
 	}
 	if nodeCacheArtifactUID(content) == "" {
-		log.FromContext(ctx).Info("Cannot resolve the node cache directory for imported content", "content", content.Name, "uid", content.UID)
+		log.FromContext(ctx).Info("Cannot resolve the source UID for imported content", "content", content.Name, "uid", content.UID)
 	}
 }
 

@@ -4,9 +4,13 @@
 package testutil
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/localcopy"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/stretchr/testify/require"
@@ -25,4 +29,24 @@ func WriteNodeCacheCopy(t *testing.T, basePath, contentUID, manifestUID, contain
 		}))
 	}
 	return path
+}
+
+// DirectoryAbsent rejects a link at any component, including a dangling
+// link. Callers construct this absolute path through the artifact layout API.
+func DirectoryAbsent(path string) (bool, error) {
+	current := string(filepath.Separator)
+	for _, part := range strings.Split(strings.TrimPrefix(path, current), string(filepath.Separator)) {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return false, localcopy.ErrInvalidCopy
+		}
+	}
+	return false, nil
 }
