@@ -272,7 +272,7 @@ func (c *Controller) abort(ctx context.Context, op *operation, err error, commit
 
 // Use the last acknowledged sizes. Commit never reads the grant from the API.
 func (c *Controller) checkCapacity(op *operation, size uint64) error {
-	obj := c.current.Load()
+	obj := c.view.object.Load()
 	if obj == nil || obj.UID != op.cacheUID || !cacheGrantMatches(obj, op.snapshot) {
 		op.cancel(errCacheWithdrawn)
 		return errCacheWithdrawn
