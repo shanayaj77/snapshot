@@ -1,0 +1,9 @@
+kind: Changed
+body: |-
+  The node agent queues a Normal event instead of waiting for the API server to
+  accept it, so the restore or capture that produced it carries on. Warning
+  events are still written in place, and so is a Normal event that arrives when
+  the queue is full, which happens only while the writes themselves are not
+  completing. An Event API that stalls now costs a restore nothing until then,
+  where it used to cost up to ten seconds for each event.
+time: 2026-12-30T12:45:00Z

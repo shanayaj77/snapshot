@@ -68,16 +68,16 @@ func (w *NodeController) recoverSourceAfterFailedDump(
 			// Saying it was terminated would leave the workload suspended while
 			// the only thing an owner can see says it is gone.
 			log.Error(err, "Failed to kill target after checkpoint failure")
-			emitRecoveryEvent(recoveryCtx, w.clientset, log, pod, reasonSourcePodTerminationFailed,
+			emitRecoveryEvent(recoveryCtx, w.clientset, w.events, log, pod, reasonSourcePodTerminationFailed,
 				fmt.Sprintf("Could not terminate the source Pod after a failed checkpoint, so it may still be suspended: %v", err))
 			return false
 		}
-		emitRecoveryEvent(recoveryCtx, w.clientset, log, pod, reasonSourcePodTerminated,
+		emitRecoveryEvent(recoveryCtx, w.clientset, w.events, log, pod, reasonSourcePodTerminated,
 			fmt.Sprintf("Terminated the source Pod after a failed checkpoint: %s", reason))
 		return false
 	}
 	log.Info("Source Pod resumed after a failed checkpoint", "pid", containerPID)
-	emitRecoveryEvent(recoveryCtx, w.clientset, log, pod, reasonSourcePodResumed,
+	emitRecoveryEvent(recoveryCtx, w.clientset, w.events, log, pod, reasonSourcePodResumed,
 		"Resumed the source Pod after a failed checkpoint; it is still running")
 	return true
 }
@@ -85,7 +85,10 @@ func (w *NodeController) recoverSourceAfterFailedDump(
 // emitRecoveryEvent tells the source Pod's owner what became of their workload.
 // The PodSnapshot only says the checkpoint failed, which does not say whether
 // the workload is still alive.
-func emitRecoveryEvent(ctx context.Context, clientset kubernetes.Interface, log logr.Logger, pod *corev1.Pod, reason, message string) {
+func emitRecoveryEvent(
+	ctx context.Context, clientset kubernetes.Interface, events *eventWriter, log logr.Logger,
+	pod *corev1.Pod, reason, message string,
+) {
 	if pod == nil {
 		return
 	}
@@ -93,7 +96,7 @@ func emitRecoveryEvent(ctx context.Context, clientset kubernetes.Interface, log 
 	if reason == reasonSourcePodResumed {
 		eventType = corev1.EventTypeNormal
 	}
-	emitPodEvent(ctx, clientset, log, pod, snapshotEventComponent, eventType, reason, message)
+	emitPodEvent(ctx, clientset, events, log, pod, snapshotEventComponent, eventType, reason, message)
 }
 
 // reviveSource hands the workload back its GPUs and checks that CRIU let go,

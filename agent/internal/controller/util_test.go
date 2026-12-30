@@ -93,7 +93,7 @@ func TestEmitPodEventDoesNotOutliveItsTimeout(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		emitPodEvent(context.Background(), clientset, logr.Discard(), pod,
+		emitPodEvent(context.Background(), clientset, nil, logr.Discard(), pod,
 			snapshotEventComponent, corev1.EventTypeWarning, "StalledOnPurpose", "message")
 	}()
 

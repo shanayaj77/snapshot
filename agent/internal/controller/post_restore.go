@@ -124,7 +124,7 @@ func (op *restoreOperation) notifyPostRestore(ctx context.Context) error {
 		return nil
 	}
 	return retryNotify(logr.NewContext(ctx, op.log), op.log, op.postRestorePeriod, op.controller.postRestoreWaitFn,
-		op.notifyAttempt, postRestoreWarning(op.controller.clientset, op.pod, op.destination))
+		op.notifyAttempt, postRestoreWarning(op.controller.clientset, op.controller.events, op.pod, op.destination))
 }
 
 // notifyAttempt runs the post-restore action once, for retryNotify. If the
@@ -153,14 +153,16 @@ func (op *restoreOperation) postRestoreTarget() lifecyclehooks.PostRestoreTarget
 // until the restore deadline the Pod otherwise looks like a slow restore. Only
 // the first call posts one, and none does once ctx ended: then nothing is
 // retried.
-func postRestoreWarning(clientset kubernetes.Interface, pod *corev1.Pod, container string) func(context.Context, error) {
+func postRestoreWarning(
+	clientset kubernetes.Interface, events *eventWriter, pod *corev1.Pod, container string,
+) func(context.Context, error) {
 	warned := false
 	return func(ctx context.Context, err error) {
 		if warned || ctx.Err() != nil {
 			return
 		}
 		warned = true
-		emitPodEvent(ctx, clientset, logr.FromContextOrDiscard(ctx), pod, snapshotEventComponent, corev1.EventTypeWarning,
+		emitPodEvent(ctx, clientset, events, logr.FromContextOrDiscard(ctx), pod, snapshotEventComponent, corev1.EventTypeWarning,
 			postRestoreActionFailedReason,
 			fmt.Sprintf("The post-restore action of container %q failed and is retried until the restore deadline: %v", container, err))
 	}

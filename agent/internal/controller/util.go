@@ -44,14 +44,15 @@ const (
 // A var so a test does not have to wait out the real bound.
 var eventWriteTimeout = 10 * time.Second
 
-func emitPodEvent(ctx context.Context, clientset kubernetes.Interface, log logr.Logger, pod *corev1.Pod, component, eventType, reason, message string) {
+// newPodEvent describes what happened to pod now, whenever the write lands.
+func newPodEvent(pod *corev1.Pod, component, eventType, reason, message string) *corev1.Event {
 	now := time.Now()
 	reportingInstance := pod.Spec.NodeName
 	if reportingInstance == "" {
 		reportingInstance = component
 	}
 	reportingInstance = truncateUTF8(reportingInstance, eventReportingInstanceLengthLimit)
-	event := &corev1.Event{
+	return &corev1.Event{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName: fmt.Sprintf("%s-", pod.Name),
 			Namespace:    pod.Namespace,
@@ -77,14 +78,17 @@ func emitPodEvent(ctx context.Context, clientset kubernetes.Interface, log logr.
 		ReportingController: component,
 		ReportingInstance:   reportingInstance,
 	}
+}
 
+// writePodEvent makes one bounded, best-effort attempt to record event.
+func writePodEvent(ctx context.Context, clientset kubernetes.Interface, log logr.Logger, event *corev1.Event) {
 	writeCtx, cancel := context.WithTimeout(ctx, eventWriteTimeout)
 	defer cancel()
-	if _, err := clientset.CoreV1().Events(pod.Namespace).Create(writeCtx, event, metav1.CreateOptions{}); err != nil {
+	if _, err := clientset.CoreV1().Events(event.Namespace).Create(writeCtx, event, metav1.CreateOptions{}); err != nil {
 		log.Error(err, "Failed to create event",
-			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name),
-			"reason", reason,
-			"message", message,
+			"pod", fmt.Sprintf("%s/%s", event.InvolvedObject.Namespace, event.InvolvedObject.Name),
+			"reason", event.Reason,
+			"message", event.Message,
 		)
 	}
 }

@@ -468,7 +468,7 @@ func (w *NodeController) runCheckpoint(
 			// Refined like the outer loop's, so one cause does not read as two
 			// problems under two reasons.
 			refined, _ := w.staging.refineFullStaging(ctx, classifyCaptureFailure(dumpErr), dumpErr, containerPID)
-			reportAttemptFailed(ctx, w.clientset, logger, pod, refined.reason, spent+repeat, budget, dumpErr)
+			reportAttemptFailed(ctx, w.clientset, w.events, logger, pod, refined.reason, spent+repeat, budget, dumpErr)
 		}
 		artifact, err := w.attemptCheckpoint(captureCtx, content, pod, containerName, containerID, containerPID,
 			cuInterposeRequested, contentUID, artifactPath, budget-spent, w.staging.dumpWorthRepeating(ctx, containerPID), onDumpRepeat)
@@ -529,7 +529,7 @@ func (w *NodeController) runCheckpoint(
 				terminalReason(attempt.failure, spent, budget), recordedCause(err, spent, budget))
 		}
 		spent++
-		reportAttemptFailed(ctx, w.clientset, logger, pod, attempt.failure.reason, spent, budget, err)
+		reportAttemptFailed(ctx, w.clientset, w.events, logger, pod, attempt.failure.reason, spent, budget, err)
 	}
 }
 
@@ -590,7 +590,7 @@ func (w *NodeController) failCheckpoint(
 	ctx context.Context, logger logr.Logger, content *snapshotv1alpha1.PodSnapshotContent,
 	pod *corev1.Pod, reason string, cause error,
 ) error {
-	emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning,
+	emitPodEvent(ctx, w.clientset, w.events, logger, pod, snapshotEventComponent, corev1.EventTypeWarning,
 		reason, fmt.Sprintf("Checkpoint failed: %v", cause))
 	return w.captureStatus.markCheckpointFailed(ctx, content, reason, cause)
 }
@@ -599,9 +599,10 @@ func (w *NodeController) failCheckpoint(
 // another is coming. Both a repeated dump and a fresh attempt report through
 // here, so the retries read the same whichever kind was spent.
 func reportAttemptFailed(
-	ctx context.Context, clientset kubernetes.Interface, logger logr.Logger, pod *corev1.Pod, reason string, spent, budget int, err error,
+	ctx context.Context, clientset kubernetes.Interface, events *eventWriter, logger logr.Logger,
+	pod *corev1.Pod, reason string, spent, budget int, err error,
 ) {
-	emitPodEvent(ctx, clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning,
+	emitPodEvent(ctx, clientset, events, logger, pod, snapshotEventComponent, corev1.EventTypeWarning,
 		reasonCheckpointAttemptFailed,
 		fmt.Sprintf("Checkpoint attempt failed (%s); retrying, %d of %d retries used: %v",
 			reason, spent, budget, err))
@@ -623,7 +624,7 @@ func (w *NodeController) warnLivenessProbe(ctx context.Context, logger logr.Logg
 		}
 		// The first failure can come right as the dump starts.
 		budget := time.Duration(probe.PeriodSeconds*(probe.FailureThreshold-1)) * time.Second
-		emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning,
+		emitPodEvent(ctx, w.clientset, w.events, logger, pod, snapshotEventComponent, corev1.EventTypeWarning,
 			reasonLivenessProbeDuringCheckpoint,
 			fmt.Sprintf("Container %q has a liveness probe. The workload is stopped for the whole dump, so the probe can fail "+
 				"and the kubelet can restart the container during the checkpoint. The probe's budget, about %s "+
@@ -772,7 +773,7 @@ func (w *NodeController) failCheckpointOnContainerExit(ctx context.Context, cont
 	message := checkpointContainerExitMessage(failed)
 	logger := logr.FromContextOrDiscard(ctx).WithValues("container", failed.Name)
 	logger.Info("Checkpoint container failed", "exit_code", term.ExitCode, "reason", term.Reason)
-	emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning, "CheckpointFailed", message)
+	emitPodEvent(ctx, w.clientset, w.events, logger, pod, snapshotEventComponent, corev1.EventTypeWarning, "CheckpointFailed", message)
 	w.killRunningContainers(ctx, logger, pod, fmt.Sprintf("checkpoint container %s failed", failed.Name))
 	if err := w.captureStatus.setSnapshotContentFailed(ctx, content, "CheckpointContainerFailed", errors.New(message)); err != nil {
 		return true, fmt.Errorf("write PodSnapshotContent failed status %q: %w", content.Name, err)
