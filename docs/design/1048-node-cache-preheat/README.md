@@ -137,7 +137,7 @@ sequenceDiagram
     Admin->>Coord: 1. Policy selects the snapshot and the nodes
     Coord->>CC: 2. Node cache object: the copies this node should hold
     Coord->>CC: 3. Node cache object: fill this copy from the store
-    Note over CC: 4. Record Filling
+    Note over CC: 4. Record Filling and the grant UID
     CC->>PB: 4. Fill the copy
     Store->>PB: 5. Snapshot files
     PB->>CC: 5. Copy is in the node cache
@@ -281,9 +281,9 @@ Removals and restores use no fill slots. S3 fills also share PageBroker's
 local S3 transaction slots with other S3 operations. Their files occupy the
 node cache and consume no tmpfs staging byte budget.
 
-There is no separate queue. The node cache objects are the queue, and the
-coordinator reads the grants from them after a restart. Local retry delays
-can end early when the coordinator restarts.
+The coordinator keeps one queue of waiting nodes. It adds each node once,
+in arrival order. After a restart it rebuilds the queue from the node cache
+objects. The order can change. The attempt count and minimum delays survive.
 
 1. Before granting fills, the coordinator uses a field selector to list all
    nodes with a Store source. It counts them against one limit across all
@@ -294,9 +294,31 @@ can end early when the coordinator restarts.
    state `Pending`. A copy in `Removing` counts toward the 500 status entries
    until cleanup ends. If the list is full, a copy that needs a new entry
    waits for space. A `Pending` copy already has an entry and can proceed.
-3. The node keeps its source while `Filling` and while `Pending` between
-   retries. When the copy becomes `Ready` or `Failed`, the coordinator removes
-   the source and can grant another fill.
+3. Each grant has a fresh `spec.source.grantUID` and permits one attempt.
+   The controller records the UID in `status.lastGrantUID` when it claims
+   the grant or settles it without a transfer. Discovery that reports
+   `Pending` leaves the grant unused.
+4. A matching UID and a `Filling` row keep the slot during transfer and
+   recovery. When the attempt ends, the coordinator clears the source.
+   It can reuse the slot once the API confirms release. The node cannot
+   reuse the grant, even if the source remains or the status row disappears.
+5. A node with more work joins the tail. On each pass the coordinator visits
+   each waiting node at most once. It skips copies still waiting for their
+   [retry delay](#fill) and can choose another copy on that node. If all
+   copies must wait, the node returns to the tail.
+
+```mermaid
+sequenceDiagram
+    participant A as Node A
+    participant O as Coordinator
+    participant B as Node B
+    A->>O: Pending after the first failure
+    O->>O: Confirm release and put A behind B
+    O->>B: Grant the free slot
+    B->>O: Ready
+    O->>O: Release B and check A on the shared minute check
+    O->>A: New grant once the delay has elapsed
+```
 
 If Kubernetes applies a grant after the request times out, concurrent
 fills can temporarily exceed the store limit. When the coordinator sees
@@ -304,14 +326,12 @@ that the count is at or above the limit, it waits for capacity before
 granting another fill.
 
 The coordinator sets `spec.source.grantedAt` when it grants a source.
-A matching Store source permits heartbeats. The cache controller sends one
-at least once a minute during a fill, while resolving its outcome, and
-between retries after startup cleanup and store synchronization complete.
-While either prerequisite is pending, an idle node sends no heartbeat-only
-update. Every status write updates `status.updatedAt`, including real status
-changes during startup. Nodes without a source write only status changes.
+The controller sends a heartbeat each minute only while it fills a copy
+or resolves the outcome under that grant. Every status write updates
+`status.updatedAt`. Between attempts the controller sends no heartbeats.
 
-The coordinator checks active grants once a minute and on relevant changes.
+The coordinator checks the queue on relevant changes and once a minute
+while it has grants or waiters. All nodes share this check.
 It measures silence from the later of `grantedAt` and `updatedAt`. After
 more than five minutes of silence, it releases a still-needed source and
 waits five minutes before trying that node again. A real status update
@@ -325,6 +345,12 @@ copy's source in the same update.
 A cache controller that cannot read its node cache object for five minutes
 cancels its fill. Until it does, more nodes than the store limit can read
 the snapshot store.
+
+For a preview upgrade or rollback, pause new grants, let active fills
+finish and clear old sources. Install the CRDs first. Resume scheduling
+when the operator and agents use the same grant rules. The agent ignores
+a source without a UID. The coordinator clears an unclaimed legacy source
+and waits for any `Filling` row to settle before it issues a new grant.
 
 ### Fill
 
@@ -344,8 +370,9 @@ inconclusive check waits for a retry.
 
 A fill goes like this:
 
-1. The cache controller records `Filling` against the object version that
-   grants the source. On a conflict, it checks the assignment again. After
+1. The cache controller requires a checked `Pending` copy and a fresh grant.
+   It writes `Filling` and `lastGrantUID` together against the object version
+   that grants the source. On a conflict it checks the assignment again. After
    the write succeeds, it starts the timeout, reads the named
    `PodSnapshotContent`, and asks PageBroker to fill the copy. The request
    identifies the content and names no path.
@@ -375,7 +402,7 @@ sequenceDiagram
     participant PB as PageBroker
     participant Store as Snapshot store
     participant Cache as Node cache
-    Note over CC: 1. Record Filling, then start the timeout
+    Note over CC: 1. Claim the grant and start the timeout
     CC->>PB: 1. Stage the source under the local content UID
     Store->>PB: 2. List of files and their sizes
     Note over PB: 3. Refuse a copy that does not fit the size limit
@@ -420,9 +447,11 @@ ownership.
 timeout, or interruption counts once. The cache controller records the
 count, cause, and `lastFailureTime` with the new state.
 
-- After the first or second failure, it reports `Pending`. It waits one
-  minute after the first failure and five minutes after the second. A
-  restart preserves the count and the retry time.
+- After the first or second failure, the controller reports `Pending`.
+  The coordinator releases the slot and waits at least one minute after
+  the first failure and five minutes after the second. It measures the
+  delay from `lastFailureTime`. The next queue pass can grant another
+  attempt if a slot is free.
 - After the third failure it reports `Failed` with reason `RetriesExhausted`.
 - A size limit refusal or cancellation costs no attempt. After cancellation,
   a selected copy returns to `Pending`.
@@ -504,12 +533,18 @@ After an agent restart, the controller calls `AbortTrackedNodeCacheFills`
 to cancel and drain old fills. Active readers stay protected. Atomic rename
 does not guarantee durability after power loss.
 
+If Abort fails and a transfer can still be active, the controller keeps
+the row in `Filling` and runs the same cleanup. It retries failed cleanup
+on the shared minute check. New fills, inspections and removals wait.
+Existing ready copies can still serve restores. After cleanup, report
+the original failure once or inspect the destination if Commit ran.
+
 Before starting new work, the controller checks the recorded state against
 the result on disk. A timestamp alone cannot show that a fill stopped.
 
 | State | What the cache controller does after restart |
 | --- | --- |
-| `Pending` | Check selection, source, and retry time before filling. |
+| `Pending` | Wait for a matching, unused grant before filling. |
 | `Filling` | Recover a published managed copy as `Ready`. Otherwise count the interruption once, even if the agent stopped before it called PageBroker. |
 | `Ready` | Keep the copy if selected. Otherwise start removal. |
 | `Removing` | Resume removal. Keep the size in use until PageBroker confirms cleanup. |
@@ -613,8 +648,10 @@ spec:
   source:
     contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
     from: Store
+    grantUID: 4d9d7399-6eb9-476b-8eaf-39f03f269a15
     grantedAt: "2026-11-29T13:59:00Z"
 status:
+  lastGrantUID: 4d9d7399-6eb9-476b-8eaf-39f03f269a15
   updatedAt: "2026-11-29T14:00:00Z"
   used: 157Gi
   maxSize: 300Gi
@@ -649,8 +686,10 @@ status:
 | `spec.source` | object, optional | Set while the node may fill one selected copy. |
 | `spec.source.contentUID` | string, required | The content UID of a copy in `spec.snapshots`. |
 | `spec.source.from` | enum, required | Where the copy comes from. The only value is `Store`. |
+| `spec.source.grantUID` | UUID, optional for older objects | Unique ID of this attempt. Required on each new grant. |
 | `spec.source.grantedAt` | time, optional | When the coordinator granted the source. |
 | `spec.unlistedSnapshotCount` | integer | Selected snapshots beyond the first 500 by namespace and name. They are not filled. |
+| `status.lastGrantUID` | UUID, optional | Last grant the node claimed or settled. Retained until the next claim or settlement. |
 | `status.updatedAt` | time | Time of any status write, including a heartbeat permitted by [Fill Queue](#fill-queue). |
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
 | `status.maxSize` | quantity | The configured size limit. |
@@ -749,7 +788,8 @@ component that watches the policies and all snapshots.
 Use `lastTransitionTime` to see how long a copy has been in its current
 state. During a fill, `status.updatedAt` shows contact with the API server.
 It does not measure download progress. An old timestamp is normal while
-the node waits for a source.
+the node waits for a source. Use `attempts` and `lastFailureTime` to check
+when the coordinator can grant another attempt.
 The cache controller also emits these events on its node cache object.
 Each event names the `PodSnapshot` and the `PodSnapshotContent` UID.
 Kubernetes lists the events of a cluster-scoped object in the `default`
@@ -777,12 +817,11 @@ the snapshot store: the copy is being removed.
 ### Test Plan
 
 **Unit.** Operator tests compare incremental selection with a full rebuild
-after restart. They check periodic repair, grant expiry across restarts,
-and heartbeats only on nodes with a matching Store source. Agent tests
-verify no heartbeat-only updates while idle startup cleanup or store
-synchronization is pending, and continued heartbeats during fills, outcome
-resolution, and eligible retry backoff. Real status writes extend grant
-liveness without changing the silence and legacy-grant rules. The coordinator counts grants and
+after restart. They check queue order, minimum delays, grant expiry and
+slot handoff after confirmed release. Agent tests check that a lost reply
+or a restart cannot repeat an attempt. Only active fills and recovery send
+heartbeats. Failed cleanup delays new work and preserves completed results.
+The coordinator counts grants and
 never grants a second fill on a node with a `Filling` copy. Two snapshots
 on one content give one copy until the last selection ends. A copy selected
 by two policies lists both names.
@@ -822,6 +861,8 @@ PVC store and for an S3 store, unless it names one.
   afterward. The test does not force the order of publication and withdrawal.
 - PVC store, two nodes: with timely API responses and healthy agents,
   concurrent fills stay within the store limit even when more nodes wait.
+- Fail the first attempt on one node. A second node uses the slot before
+  the first node gets a new grant and restores from its copy.
 - A copy that does not fit within the size limit is `Failed` with the reason
   `SizeLimit`, and the other copies are not affected.
 - PVC store, two nodes: a copy that a restore reads is deleted only after that

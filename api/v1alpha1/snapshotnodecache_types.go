@@ -134,6 +134,12 @@ type NodeCacheSnapshot struct {
 
 // NodeCacheSource grants permission to fill one copy.
 type NodeCacheSource struct {
+	// GrantUID identifies one authorized fill attempt. Each retry gets a new UID.
+	// +optional
+	// +kubebuilder:validation:MaxLength=36
+	// +kubebuilder:validation:Pattern="^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+	GrantUID string `json:"grantUID,omitempty"`
+
 	// ContentUID identifies the selected copy to fill.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=36
@@ -149,6 +155,12 @@ type NodeCacheSource struct {
 
 // SnapshotNodeCacheStatus reports the copies of one node.
 type SnapshotNodeCacheStatus struct {
+	// LastGrantUID identifies the last incoming grant the agent claimed or completed.
+	// +optional
+	// +kubebuilder:validation:MaxLength=36
+	// +kubebuilder:validation:Pattern="^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+	LastGrantUID string `json:"lastGrantUID,omitempty"`
+
 	// UpdatedAt is when the node last wrote the status.
 	// +optional
 	UpdatedAt *metav1.Time `json:"updatedAt,omitempty"`

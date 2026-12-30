@@ -132,7 +132,7 @@ func TestNodeCacheImportSelectionLimit(t *testing.T) {
 			}
 			alias := boundSnapshot("team-a", "second-name", "copy-000", nil)
 			last := want[len(want)-1]
-			grant := &snapshotv1alpha1.NodeCacheSource{ContentUID: last.ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			grant := &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: last.ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			cache := &snapshotv1alpha1.SnapshotNodeCache{
 				ObjectMeta: metav1.ObjectMeta{Name: node.Name},
 				Spec:       snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{last}, Source: grant},

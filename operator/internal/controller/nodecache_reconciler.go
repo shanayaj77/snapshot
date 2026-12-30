@@ -58,7 +58,6 @@ type SnapshotNodeCacheReconciler struct {
 	Now func() time.Time
 
 	waitingNodes []string
-	lastServed   string
 	grantRetries map[string]grantRetry
 
 	workQueue nodeCacheQueue
@@ -194,7 +193,8 @@ func (r *SnapshotNodeCacheReconciler) reconcileAllNodes(ctx context.Context) err
 			delete(r.grantRetries, name)
 		}
 	}
-	r.waitingNodes = nil
+	// A full resync must not reorder nodes that are already waiting.
+	r.waitingNodes = slices.DeleteFunc(r.waitingNodes, func(name string) bool { return caches[name] == nil })
 	r.enqueueNodeCache(nodeCacheDispatch)
 
 	// Keep caches whose node is gone so the loop below deletes them.

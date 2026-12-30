@@ -129,6 +129,12 @@ spec:
                     enum:
                     - Store
                     type: string
+                  grantUID:
+                    description: GrantUID identifies one authorized fill attempt.
+                      Each retry gets a new UID.
+                    maxLength: 36
+                    pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                    type: string
                   grantedAt:
                     description: GrantedAt is when the coordinator granted this source.
                     format: date-time
@@ -152,6 +158,12 @@ spec:
           status:
             description: SnapshotNodeCacheStatus reports the copies of one node.
             properties:
+              lastGrantUID:
+                description: LastGrantUID identifies the last incoming grant the agent
+                  claimed or completed.
+                maxLength: 36
+                pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                type: string
               maxSize:
                 anyOf:
                 - type: integer
