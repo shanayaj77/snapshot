@@ -350,6 +350,8 @@ CommandName(Request::CommandCase command)
       return "probe_node_cache_copy";
     case Request::kInspectNodeCacheCopy:
       return "inspect_node_cache_copy";
+    case Request::kCleanDetachedNodeCacheCopy:
+      return "clean_detached_node_cache_copy";
     case Request::kDeleteNodeCacheCopy:
       return "delete_node_cache_copy";
     case Request::kAbortTrackedNodeCacheFills:
@@ -383,12 +385,14 @@ ResultName(const Response& response)
       return "aborted";
     case Response::kGetArtifactMetadataComplete:
       return "artifact_metadata";
-    case Response::kFillNodeCacheComplete:
-      return "node_cache_filled";
+    case Response::kNodeCacheFillStaged:
+      return "node_cache_fill_staged";
     case Response::kProbeNodeCacheCopyComplete:
       return "node_cache_copy_probed";
     case Response::kInspectNodeCacheCopyComplete:
       return "node_cache_copy_inspected";
+    case Response::kCleanDetachedNodeCacheCopyComplete:
+      return "clean_detached_node_cache_copy_complete";
     case Response::kDeleteNodeCacheCopyComplete:
       return "node_cache_copy_deleted";
     case Response::kAbortTrackedNodeCacheFillsComplete:

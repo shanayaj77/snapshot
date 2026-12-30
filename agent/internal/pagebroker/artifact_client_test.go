@@ -170,8 +170,8 @@ func TestFillNodeCacheReturnsSize(t *testing.T) {
 				if request.GetTransactionId() != "fill" || !proto.Equal(request.GetFillNodeCache(), want) {
 					return fmt.Errorf("unexpected fill request: %v", request)
 				}
-				return sendResponse(connection, replyFor(request, &Response_FillNodeCacheComplete{
-					FillNodeCacheComplete: &FillNodeCacheComplete{SizeBytes: 32},
+				return sendResponse(connection, replyFor(request, &Response_NodeCacheFillStaged{
+					NodeCacheFillStaged: &NodeCacheFillStaged{SizeBytes: 32},
 				}))
 			})
 			size, err := client.FillNodeCache(t.Context(), "fill", "content-1", sources, 64, tc.timeout)
@@ -217,6 +217,12 @@ func TestNodeCacheMaintenanceRequests(t *testing.T) {
 			want:  &Request_DeleteNodeCacheCopy{DeleteNodeCacheCopy: &DeleteNodeCacheCopyRequest{ArtifactUid: "content-1"}},
 			reply: &Response_DeleteNodeCacheCopyComplete{DeleteNodeCacheCopyComplete: &DeleteNodeCacheCopyComplete{}},
 			call:  func(c Client, ctx context.Context) error { return c.DeleteNodeCacheCopy(ctx, "content-1") },
+		},
+		{
+			name:  "clean detached",
+			want:  &Request_CleanDetachedNodeCacheCopy{CleanDetachedNodeCacheCopy: &CleanDetachedNodeCacheCopyRequest{ArtifactUid: "content-1"}},
+			reply: &Response_CleanDetachedNodeCacheCopyComplete{CleanDetachedNodeCacheCopyComplete: &CleanDetachedNodeCacheCopyComplete{}},
+			call:  func(c Client, ctx context.Context) error { return c.CleanDetachedNodeCacheCopy(ctx, "content-1") },
 		},
 		{
 			name:  "clean",
@@ -742,6 +748,18 @@ func TestNodeCacheInspectionStates(t *testing.T) {
 		if (err == nil) != tc.valid || tc.valid && (result.State != tc.state || result.SizeBytes != tc.size) {
 			t.Errorf("state %v, size %d: %v, %v", tc.state, tc.size, result, err)
 		}
+	}
+}
+
+func TestNodeCacheInspectionPreservesCorruptionFailure(t *testing.T) {
+	client := artifactTestServer(t, func(conn net.Conn, req *Request) error {
+		failure := &Failure{Code: Failure_ARTIFACT_CORRUPT.Enum(), Message: proto.String("invalid cache copy layout")}
+		return sendResponse(conn, replyFor(req, &Response_Failure{Failure: failure}))
+	})
+	result, err := client.InspectNodeCacheCopy(t.Context(), "uid")
+	var failure *FailureError
+	if result != nil || !errors.As(err, &failure) || failure.Code() != Failure_ARTIFACT_CORRUPT {
+		t.Fatalf("corrupt copy inspection returned %v, %v", result, err)
 	}
 }
 

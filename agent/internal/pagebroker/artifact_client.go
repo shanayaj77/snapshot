@@ -241,7 +241,7 @@ func (c Client) artifactMetadata(ctx context.Context, transactionID string, requ
 	return result, nil
 }
 
-// FillNodeCache copies the publications into the node cache and returns their
+// FillNodeCache stages the publications in the node cache and returns their
 // total size. Commit publishes the copy and Abort discards it.
 func (c Client) FillNodeCache(ctx context.Context, transactionID, artifactUID string, sources []*NodeCacheSource, freeBytes uint64, timeout time.Duration) (uint64, error) {
 	if artifactUID == "" || len(sources) == 0 {
@@ -269,11 +269,28 @@ func (c Client) FillNodeCache(ctx context.Context, transactionID, artifactUID st
 	if err != nil {
 		return 0, err
 	}
-	result := response.GetFillNodeCacheComplete()
+	result := response.GetNodeCacheFillStaged()
 	if result == nil {
 		return 0, fmt.Errorf("unexpected PageBroker node cache fill response")
 	}
 	return result.GetSizeBytes(), nil
+}
+
+// CleanDetachedNodeCacheCopy retries cleanup without detaching a published copy.
+func (c Client) CleanDetachedNodeCacheCopy(ctx context.Context, uid string) error {
+	if uid == "" {
+		return fmt.Errorf("PageBroker detached node cache cleanup requires an artifact UID")
+	}
+	response, err := c.request(ctx, "", &Request_CleanDetachedNodeCacheCopy{
+		CleanDetachedNodeCacheCopy: &CleanDetachedNodeCacheCopyRequest{ArtifactUid: uid},
+	})
+	if err != nil {
+		return err
+	}
+	if response.GetCleanDetachedNodeCacheCopyComplete() == nil {
+		return fmt.Errorf("unexpected detached node cache cleanup response: %T", response.GetResult())
+	}
+	return nil
 }
 
 // DeleteNodeCacheCopy removes a published node cache copy. A copy in use by a

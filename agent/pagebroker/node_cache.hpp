@@ -4,10 +4,8 @@
 #pragma once
 
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -44,14 +42,10 @@ class NodeCache {
   void CheckFillAvailable(const std::string& artifact_uid) const;
   bool enabled() const { return !root_.empty(); }
 
-  // Where a fill stages its files, and where the copy is published.
   Path FillDirectory(const std::string& artifact_uid, const std::string& transaction_id) const;
-  Path CopyDirectory(const std::string& artifact_uid) const;
 
   // Checks the request alone, before a transaction exists.
   static StorageBackend::KindCase ValidateFill(const v1::FillNodeCacheRequest& fill);
-  // The failure code of an error from a fill or its publication.
-  static Failure::Code FailureCode(const std::exception& error);
 
   // The caller holds transaction.mutex() and a reader for each cached source.
   void StageFill(PreparedFill prepared, const TransferEngine& engine,
@@ -64,15 +58,14 @@ class NodeCache {
   v1::InspectNodeCacheCopyComplete InspectCopy(const std::string& uid, const std::function<void()>& check);
 
   // Caller holds the removal lease for the entire operation.
+  void CleanDetachedCopy(const std::string& uid);
   void DeleteCopy(const std::string& artifact_uid);
 
  private:
+  Path CopyDirectory(const std::string& artifact_uid) const;
   Path DetachedCopyPath(const std::string& uid) const;
   bool HasDetachedCopy(const std::string& uid) const;
 
-  inline static constexpr char kManagedCopyMarker[] = ".snapshot-managed";
-  // A stuck filesystem call can hold one handler. Retries never wait behind it.
-  std::mutex inspection_slot_;
   Path root_;
 };
 }  // namespace snapshot::pagebroker
