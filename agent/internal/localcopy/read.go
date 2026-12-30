@@ -35,8 +35,8 @@ func Read(basePath, contentUID, container string) (Copy, error) {
 }
 
 // A managed restore must distinguish a missing directory from a dangling link.
-func readManaged(basePath, uid, container string) (Copy, error) {
-	path, err := nsmount.ResolveArtifactPath(basePath, uid, container)
+func readManaged(basePath, contentUID, artifactUID, container string) (Copy, error) {
+	path, err := nsmount.ResolveArtifactPath(basePath, contentUID, container)
 	if err != nil {
 		return Copy{}, err
 	}
@@ -47,7 +47,7 @@ func readManaged(basePath, uid, container string) (Copy, error) {
 	if absent {
 		return Copy{}, os.ErrNotExist
 	}
-	return readManifest(path, uid, container)
+	return readManifest(path, artifactUID, container)
 }
 
 func readManifest(path, contentUID, container string) (Copy, error) {
@@ -60,12 +60,6 @@ func readManifest(path, contentUID, container string) (Copy, error) {
 		return copy, ErrInvalidCopy
 	}
 	return copy, nil
-}
-
-// DirectoryAbsent rejects a link at any component, including a dangling
-// link. Callers construct this absolute path through the artifact layout API.
-func DirectoryAbsent(path string) (bool, error) {
-	return directoryAbsent(path, "")
 }
 
 func directoryAbsent(path, root string) (bool, error) {
@@ -112,7 +106,7 @@ func ImportedArtifact(content *snapshotv1alpha1.PodSnapshotContent) (*snapshotv1
 	return published, nil
 }
 
-// ArtifactUID names the directory of the content that took the checkpoint.
+// ArtifactUID identifies the source recorded in the checkpoint manifest.
 func ArtifactUID(content *snapshotv1alpha1.PodSnapshotContent) (string, error) {
 	uid, _, err := ArtifactIdentity(content)
 	return uid, err

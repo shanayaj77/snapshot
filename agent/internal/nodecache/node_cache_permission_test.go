@@ -213,7 +213,7 @@ func TestCachePermissionDenialRetainsUnfundedAndInterruptedCopies(t *testing.T) 
 						grantCacheCopy(o, 0)
 					})
 				}
-				h.tick(5 * time.Second)
+				h.tick(time.Minute)
 				ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 				assert.Zero(t, cacheRow(ready, "content-uid").Attempts)
 				assert.Nil(t, cacheRow(ready, "content-uid").LastFailureTime)
@@ -245,8 +245,8 @@ func TestCachePermissionDenialAtContentAncestorSettlesAttempt(t *testing.T) {
 	assert.Equal(t, []string{"clean", "stage", "abort", "stage", "abort"}, cacheOperations(h.broker))
 }
 
-func TestCacheAPIPermissionDenialDoesNotSpendAttempt(t *testing.T) {
-	obj, content := cacheFixture(true)
+func TestCacheUngrantedDiscoveryDefersWhenContentIsUnreadable(t *testing.T) {
+	obj, content := cacheFixture(false)
 	synctest.Test(t, func(t *testing.T) {
 		var readable atomic.Bool
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, result client.Object, opts ...client.GetOption) error {
@@ -265,15 +265,12 @@ func TestCacheAPIPermissionDenialDoesNotSpendAttempt(t *testing.T) {
 		stored := &snapshotv1alpha1.SnapshotNodeCache{}
 		require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: "node-a"}, stored))
 		row := cacheRow(stored, "content-uid")
-		require.NotNil(t, row)
-		require.Equal(t, snapshotv1alpha1.NodeCacheCopyFilling, row.State)
-		require.Zero(t, row.Attempts)
+		require.Nil(t, row)
 		assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 		assert.Empty(t, h.events)
 		readable.Store(true)
-		h.tick(5 * time.Second)
+		h.tick(time.Minute)
 		h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
-		h.event(eventCopyReady)
 		h.stop()
 		assert.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 		assert.Empty(t, h.events)
@@ -285,7 +282,7 @@ func TestCachePermissionFailurePreservesWithdrawalFromFillRequest(t *testing.T) 
 	h, witness := cachePermissionHarness(t, obj, content)
 	withdrawn := make(chan error, 1)
 	h.broker.inspect = func(ctx context.Context, uid string) (CopyStatus, error) {
-		if uid != "content-uid" {
+		if uid != "content-uid" || len(h.broker.inspected()) == 1 {
 			return h.broker.fixture(uid)
 		}
 		live := &snapshotv1alpha1.SnapshotNodeCache{}
@@ -300,7 +297,7 @@ func TestCachePermissionFailurePreservesWithdrawalFromFillRequest(t *testing.T) 
 		}
 		return CopyStatus{}, errInspectionDenied
 	}
-	h.broker.stage = func(context.Context, FillRequest) (uint64, error) { return 0, errCacheConflict }
+	h.broker.stage = func(context.Context, FillRequest) (uint64, error) { return 0, errCacheCopyExists }
 	h.start()
 	select {
 	case err := <-withdrawn:

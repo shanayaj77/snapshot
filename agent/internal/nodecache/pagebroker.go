@@ -39,17 +39,22 @@ func (b *PageBroker) Commit(ctx context.Context, id string) error {
 func (b *PageBroker) Abort(ctx context.Context, id string) error {
 	return brokerFailure(b.Client.Abort(ctx, id))
 }
-func (b *PageBroker) Delete(ctx context.Context, artifactUID string) error {
-	return brokerFailure(b.Client.DeleteNodeCacheCopy(ctx, artifactUID))
+func (b *PageBroker) Delete(ctx context.Context, contentUID string) error {
+	return brokerFailure(b.Client.DeleteNodeCacheCopy(ctx, contentUID))
 }
 
-// Inspect reports ownership and size for the physical artifact UID.
+// Inspect reports ownership and size for the local content UID.
 func (b *PageBroker) Inspect(ctx context.Context, uid string) (CopyStatus, error) {
 	result, err := b.Client.InspectNodeCacheCopy(ctx, uid)
 	if err != nil {
 		var failure *pagebroker.FailureError
-		if errors.As(err, &failure) && failure.Code() == pagebroker.Failure_ACCESS_DENIED {
-			return CopyStatus{}, errInspectionDenied
+		if errors.As(err, &failure) {
+			switch failure.Code() {
+			case pagebroker.Failure_ACCESS_DENIED:
+				return CopyStatus{}, errInspectionDenied
+			case pagebroker.Failure_ARTIFACT_CORRUPT:
+				return CopyStatus{}, errCacheInvalidCopy
+			}
 		}
 		return CopyStatus{}, brokerFailure(err)
 	}
@@ -64,24 +69,6 @@ func (b *PageBroker) Inspect(ctx context.Context, uid string) (CopyStatus, error
 		return CopyStatus{State: CopyRemoving}, nil
 	default:
 		return CopyStatus{}, errCacheUnavailable
-	}
-}
-
-// Probe reports presence without validating the contents of a copy.
-func (b *PageBroker) Probe(ctx context.Context, uid, container string) (CopyState, error) {
-	r, err := b.Client.ProbeNodeCacheCopy(ctx, uid, container)
-	if err != nil {
-		return CopyUnknown, brokerFailure(err)
-	}
-	switch r.State {
-	case pagebroker.NodeCacheCopyState_ABSENT:
-		return CopyAbsent, nil
-	case pagebroker.NodeCacheCopyState_PRESENT:
-		return CopyPresent, nil
-	case pagebroker.NodeCacheCopyState_DELETION_PENDING:
-		return CopyRemoving, nil
-	default:
-		return CopyUnknown, errCacheUnavailable
 	}
 }
 
@@ -106,31 +93,32 @@ func (b *PageBroker) Stage(ctx context.Context, request FillRequest) (uint64, er
 	if remaining <= 0 {
 		return 0, context.DeadlineExceeded
 	}
-	size, err := b.Client.FillNodeCache(ctx, request.TransactionID, request.ArtifactUID, sources, request.FreeBytes, remaining)
+	size, err := b.Client.FillNodeCache(ctx, request.TransactionID, request.ContentUID, sources, request.FreeBytes, remaining)
 	return size, brokerFailure(err)
 }
 
 func (b *PageBroker) sources(ctx context.Context, request FillRequest) ([]*pagebroker.NodeCacheSource, error) {
-	if b.Resolver == nil || len(request.Containers) == 0 {
+	if b.Resolver == nil || len(request.Sources) == 0 {
 		return nil, errCacheUnavailable
 	}
 	if request.Binding == nil {
 		return b.legacySources(ctx, request)
 	}
+	for _, source := range request.Sources {
+		if source.ArtifactHandle == "" || coordination.ValidateBinding(request.Binding.StoreID, request.ArtifactUID, source.ContainerName) != nil {
+			return nil, errCacheUnavailable
+		}
+	}
 	backend, err := b.Resolver.ResolveStorage(ctx, request.Binding)
 	if err != nil {
 		return nil, errCacheStorageRead
 	}
-	if len(request.Publications) != len(request.Containers) {
-		return nil, errCacheUnavailable
-	}
-	sources := make([]*pagebroker.NodeCacheSource, 0, len(request.Containers))
-	for i, container := range request.Containers {
-		published := request.Publications[i]
-		if coordination.ValidateBinding(request.Binding.StoreID, request.ArtifactUID, container) != nil || published.ContainerName != container || published.ArtifactHandle == "" {
-			return nil, errCacheUnavailable
-		}
-		sources = append(sources, &pagebroker.NodeCacheSource{ContainerName: container, Artifact: snapshotstore.PublishedArtifact(request.Binding.StoreID, published.ArtifactHandle, backend)})
+	sources := make([]*pagebroker.NodeCacheSource, 0, len(request.Sources))
+	for _, source := range request.Sources {
+		sources = append(sources, &pagebroker.NodeCacheSource{
+			ContainerName: source.ContainerName,
+			Artifact:      snapshotstore.PublishedArtifact(request.Binding.StoreID, source.ArtifactHandle, backend),
+		})
 	}
 	return sources, nil
 }
@@ -146,12 +134,13 @@ func (b *PageBroker) legacySources(ctx context.Context, request FillRequest) ([]
 		return nil, errCacheLegacy
 	}
 	backend := &pagebroker.StorageBackend{Kind: &pagebroker.StorageBackend_Filesystem{Filesystem: &pagebroker.FilesystemStorage{Directory: &directory}}}
-	sources := make([]*pagebroker.NodeCacheSource, 0, len(request.Containers))
-	for _, container := range request.Containers {
+	sources := make([]*pagebroker.NodeCacheSource, 0, len(request.Sources))
+	for _, source := range request.Sources {
+		container := source.ContainerName
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if coordination.ValidateBinding(storeID, request.ArtifactUID, container) != nil {
+		if source.ArtifactHandle != "" || coordination.ValidateBinding(storeID, request.ArtifactUID, container) != nil {
 			return nil, errCacheUnavailable
 		}
 		artifact, err := b.legacyPublication(ctx, &pagebroker.ArtifactTarget{StoreId: storeID, Artifact: &pagebroker.ArtifactIdentity{ArtifactUid: request.ArtifactUID, ContainerName: container}, Storage: backend})
@@ -185,9 +174,6 @@ func (b *PageBroker) legacyPublication(ctx context.Context, target *pagebroker.A
 	if err != nil || !manifest.Artifact.Matches(target.Artifact.ArtifactUid, target.Artifact.ContainerName) {
 		return nil, errCacheStorageRead
 	}
-	if artifact.GetStoreId() != target.StoreId || artifact.GetArtifactHandle() == "" {
-		return nil, errCacheStorageRead
-	}
 	return snapshotstore.PublishedArtifact(artifact.StoreId, artifact.ArtifactHandle, target.Storage), nil
 }
 
@@ -217,8 +203,8 @@ func brokerFailure(err error) error {
 			return errCacheDiskFull
 		case pagebroker.Failure_NODE_CACHE_COPY_IN_USE:
 			return errCacheCopyInUse
-		case pagebroker.Failure_NODE_CACHE_COPY_EXISTS, pagebroker.Failure_TRANSACTION_CONFLICT:
-			return errCacheConflict
+		case pagebroker.Failure_NODE_CACHE_COPY_EXISTS:
+			return errCacheCopyExists
 		case pagebroker.Failure_STORAGE_ERROR, pagebroker.Failure_STORE_MISMATCH, pagebroker.Failure_ACCESS_DENIED, pagebroker.Failure_STORAGE_UNAVAILABLE, pagebroker.Failure_ARTIFACT_NOT_FOUND, pagebroker.Failure_ARTIFACT_CORRUPT, pagebroker.Failure_UNSUPPORTED_ARTIFACT:
 			return errCacheStorageRead
 		}

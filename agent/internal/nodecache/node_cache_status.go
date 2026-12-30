@@ -31,12 +31,11 @@ const (
 )
 
 var (
-	errContentRead      = errors.New("cannot read snapshot content")
 	errCacheWithdrawn   = errors.New("copy is no longer authorized")
 	errCacheShutdown    = errors.New("cache controller stopped")
 	errCacheInterrupted = errors.New("fill interrupted by restart")
 	errCacheSizeLimit   = errors.New("copy exceeds the node cache size limit")
-	errCacheConflict    = errors.New("copy publication outcome is uncertain")
+	errCacheCopyExists  = errors.New("node cache destination exists")
 	errCacheUnavailable = errors.New("copy transfer unavailable")
 	errCacheDiskFull    = errors.New("not enough local disk space")
 	errCacheStorageRead = errors.New("snapshot storage read failed")
@@ -49,7 +48,7 @@ var (
 // cacheSafeFailure returns the error that status and events may show.
 func cacheSafeFailure(err error) error {
 	for _, safe := range []error{
-		errCacheSizeLimit, errCacheConflict, errCacheWithdrawn, errCacheLegacy, errCacheInvalidCopy, errCacheDiskFull,
+		errCacheSizeLimit, errCacheCopyExists, errCacheWithdrawn, errCacheLegacy, errCacheInvalidCopy, errCacheDiskFull,
 		errCacheStorageRead, errCacheInterrupted, errCacheAccounting, context.DeadlineExceeded,
 	} {
 		if errors.Is(err, safe) {
@@ -64,6 +63,9 @@ func logCacheBackendFailure(ctx context.Context, message string, err error, fiel
 }
 
 func cacheSelection(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) *snapshotv1alpha1.NodeCacheSnapshot {
+	if obj == nil {
+		return nil
+	}
 	for i := range obj.Spec.Snapshots {
 		if obj.Spec.Snapshots[i].ContentUID == uid {
 			return &obj.Spec.Snapshots[i]
@@ -83,7 +85,12 @@ func cacheGrant(obj *snapshotv1alpha1.SnapshotNodeCache) *snapshotv1alpha1.NodeC
 
 func cacheGrantMatches(obj *snapshotv1alpha1.SnapshotNodeCache, s snapshotv1alpha1.NodeCacheSnapshot) bool {
 	grant := cacheGrant(obj)
-	return grant != nil && grant.ContentUID == s.ContentUID && grant.ContentName == s.ContentName && grant.ArtifactUID == s.ArtifactUID
+	return grant != nil && sameSelection(grant, &s)
+}
+
+// Policy and display name changes do not change the requested copy.
+func sameSelection(a, b *snapshotv1alpha1.NodeCacheSnapshot) bool {
+	return a.ContentUID == b.ContentUID && a.ContentName == b.ContentName && a.ArtifactUID == b.ArtifactUID
 }
 
 func cacheRow(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) *snapshotv1alpha1.NodeCacheSnapshotStatus {
@@ -109,7 +116,7 @@ func dropRow(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) {
 	})
 }
 
-// Only a check before the first attempt records a directory on a Pending row.
+// Only a check before the first attempt records a source on a Pending row.
 func checkedPending(row *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
 	return row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending && row.Attempts == 0 && row.ArtifactUID != ""
 }
@@ -179,16 +186,20 @@ func cacheRowsEqual(a, b *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
 	return apiequality.Semantic.DeepEqual(left, right)
 }
 
-// cacheRowHoldsDirectory reports the rows that keep the UID of their directory.
-func cacheRowHoldsDirectory(row *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+// cacheRowRecordsSource reports the rows that keep their source UID.
+func cacheRowRecordsSource(row *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
 	return row.State == snapshotv1alpha1.NodeCacheCopyReady ||
 		row.State == snapshotv1alpha1.NodeCacheCopyFilling ||
-		row.State == snapshotv1alpha1.NodeCacheCopyRemoving ||
 		row.Reason == snapshotv1alpha1.NodeCacheCopyMissing
 }
 
-// cacheRowArtifactUID names the directory of a row. A copy of content that
-// was not imported is in the directory of its content UID.
+// A failed attempt can leave a pre-existing managed copy on the node.
+func needsWithdrawalCheck(row *snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
+	return row.State == snapshotv1alpha1.NodeCacheCopyFailed &&
+		(row.Reason == snapshotv1alpha1.NodeCacheCopyMissing || row.Reason == snapshotv1alpha1.NodeCacheCopyRetriesExhausted)
+}
+
+// Native copies use the content UID as their source UID.
 func cacheRowArtifactUID(row *snapshotv1alpha1.NodeCacheSnapshotStatus) string {
 	if row.ArtifactUID != "" {
 		return row.ArtifactUID
@@ -276,10 +287,11 @@ func (c *Controller) normalize(before, next *snapshotv1alpha1.SnapshotNodeCache,
 		if row.State != snapshotv1alpha1.NodeCacheCopyFailed {
 			row.Reason = ""
 		}
-		// Pending can name the directory checked before the first attempt.
-		if cacheRowHoldsDirectory(row) {
+		// A withdrawn failed copy can enter Removing without a known source.
+		// Preserve the recorded UID, if any, until removal completes.
+		if cacheRowRecordsSource(row) {
 			row.ArtifactUID = cacheRowArtifactUID(row)
-		} else if !checkedPending(row) {
+		} else if row.State != snapshotv1alpha1.NodeCacheCopyRemoving && !checkedPending(row) {
 			row.ArtifactUID = ""
 		}
 		if selected := cacheSelection(next, row.ContentUID); selected != nil {

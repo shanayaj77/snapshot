@@ -4,16 +4,20 @@
 suite: agent configuration rollout
 templates:
   - templates/daemonset.yaml
+  - templates/operator-deployment.yaml
+  - templates/configmap.yaml
 tests:
   # The agent reads config.yaml once at startup, so a changed setting reaches a
   # running agent only when the pod template changes with it.
   - it: stamps the agent pod with a checksum of the agent configuration
+    template: templates/daemonset.yaml
     asserts:
       - matchRegex:
           path: spec.template.metadata.annotations["checksum/agent-config"]
           pattern: ^[0-9a-f]{64}$
 
   - it: does not let podAnnotations override the agent configuration checksum
+    template: templates/daemonset.yaml
     set:
       daemonset.podAnnotations:
         checksum/agent-config: hijacked
@@ -27,6 +31,7 @@ tests:
           value: platform
 
   - it: keeps the agent configuration checksum alongside the OpenShift SCC pin
+    template: templates/daemonset.yaml
     set:
       openshift.enabled: true
       daemonset.podAnnotations:
@@ -39,6 +44,84 @@ tests:
           path: spec.template.metadata.annotations["openshift.io/required-scc"]
           value: privileged
 
+  - it: records the default disabled configuration
+    set:
+      storage.nodeCache.enabled: false
+    asserts:
+      - matchSnapshot:
+          path: spec.template.metadata.annotations
+        template: templates/daemonset.yaml
+      - matchSnapshot:
+          path: spec.template.metadata.annotations["checksum/config"]
+        template: templates/operator-deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=2
+        template: templates/operator-deployment.yaml
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: nodeCacheFillTimeout
+        template: templates/configmap.yaml
+
+  - it: keeps both pod templates when the disabled cache timeout changes
+    set:
+      storage.nodeCache.enabled: false
+      storage.nodeCache.fillTimeout: 1h
+    asserts:
+      - matchSnapshot:
+          path: spec.template.metadata.annotations
+        template: templates/daemonset.yaml
+      - matchSnapshot:
+          path: spec.template.metadata.annotations["checksum/config"]
+        template: templates/operator-deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=2
+        template: templates/operator-deployment.yaml
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: nodeCacheFillTimeout
+        template: templates/configmap.yaml
+
+  - it: records the default manual configuration
+    set:
+      storage.nodeCache.enabled: true
+    asserts:
+      - matchSnapshot:
+          path: spec.template.metadata.annotations
+        template: templates/daemonset.yaml
+      - matchSnapshot:
+          path: spec.template.metadata.annotations["checksum/config"]
+        template: templates/operator-deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=2
+        template: templates/operator-deployment.yaml
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: nodeCacheFillTimeout
+        template: templates/configmap.yaml
+
+  - it: keeps both pod templates when the manual cache timeout changes
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.fillTimeout: 1h
+    asserts:
+      - matchSnapshot:
+          path: spec.template.metadata.annotations
+        template: templates/daemonset.yaml
+      - matchSnapshot:
+          path: spec.template.metadata.annotations["checksum/config"]
+        template: templates/operator-deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=2
+        template: templates/operator-deployment.yaml
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: nodeCacheFillTimeout
+        template: templates/configmap.yaml
+
   - it: records the effective managed cache configuration
     set:
       storage.nodeCache.enabled: true
@@ -46,6 +129,18 @@ tests:
     asserts:
       - matchSnapshot:
           path: spec.template.metadata.annotations
+        template: templates/daemonset.yaml
+      - matchSnapshot:
+          path: spec.template.metadata.annotations["checksum/config"]
+        template: templates/operator-deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=2
+        template: templates/operator-deployment.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "2h"'
+        template: templates/configmap.yaml
 
   - it: keeps the agent configuration when only the global fill limit changes
     set:
@@ -55,6 +150,18 @@ tests:
     asserts:
       - matchSnapshot:
           path: spec.template.metadata.annotations
+        template: templates/daemonset.yaml
+      - matchSnapshot:
+          path: spec.template.metadata.annotations["checksum/config"]
+        template: templates/operator-deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=3
+        template: templates/operator-deployment.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "2h"'
+        template: templates/configmap.yaml
 
   - it: rolls the agent when the cache size changes
     set:
@@ -63,8 +170,20 @@ tests:
     asserts:
       - matchSnapshot:
           path: spec.template.metadata.annotations
+        template: templates/daemonset.yaml
+      - matchSnapshot:
+          path: spec.template.metadata.annotations["checksum/config"]
+        template: templates/operator-deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=2
+        template: templates/operator-deployment.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "2h"'
+        template: templates/configmap.yaml
 
-  - it: rolls the agent when the fill timeout changes
+  - it: rolls only the agent when the managed fill timeout changes
     set:
       storage.nodeCache.enabled: true
       storage.nodeCache.maxSize: 1Gi
@@ -72,3 +191,15 @@ tests:
     asserts:
       - matchSnapshot:
           path: spec.template.metadata.annotations
+        template: templates/daemonset.yaml
+      - matchSnapshot:
+          path: spec.template.metadata.annotations["checksum/config"]
+        template: templates/operator-deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-cache-max-store-fills=2
+        template: templates/operator-deployment.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'nodeCacheFillTimeout: "1h"'
+        template: templates/configmap.yaml

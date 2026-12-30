@@ -1,0 +1,141 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package nodecache
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+func TestCacheWithdrawnExhaustedCopyRequiresOwnershipAndConfirmation(t *testing.T) {
+	for _, scenario := range []string{"manual replacement", "reselection", "status conflict"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheReadyFixture()
+				selected := obj.Spec.Snapshots[0]
+				obj.Spec.Snapshots = nil
+				row := &obj.Status.Snapshots[0]
+				row.State, row.Reason, row.Size = snapshotv1alpha1.NodeCacheCopyFailed, snapshotv1alpha1.NodeCacheCopyRetriesExhausted, nil
+				row.Attempts = snapshotv1alpha1.NodeCacheMaxAttempts
+				row.ArtifactUID = ""
+				var refused atomic.Bool
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, dst client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					next := dst.(*snapshotv1alpha1.SnapshotNodeCache)
+					if scenario == "status conflict" && cacheHasState(snapshotv1alpha1.NodeCacheCopyRemoving)(next) && !refused.Swap(true) {
+						return apierrors.NewConflict(schema.GroupResource{Group: snapshotv1alpha1.GroupVersion.Group, Resource: "snapshotnodecaches"}, obj.Name, errors.New("status changed"))
+					}
+					return cl.SubResource(sub).Patch(ctx, dst, patch, opts...)
+				}})
+				path := writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
+				if scenario == "manual replacement" {
+					require.NoError(t, os.Remove(filepath.Join(path, "..", "..", ".snapshot-managed")))
+				}
+				releaseInspect := make(chan struct{})
+				if scenario == "reselection" {
+					h.broker.inspect = func(ctx context.Context, uid string) (CopyStatus, error) {
+						select {
+						case <-releaseInspect:
+							return h.broker.fixture(uid)
+						case <-ctx.Done():
+							return CopyStatus{}, ctx.Err()
+						}
+					}
+				}
+				h.broker.delete = func(context.Context, string) error { return nil }
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				if scenario == "reselection" {
+					h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+						o.Spec.Snapshots = []snapshotv1alpha1.NodeCacheSnapshot{selected}
+					})
+					synctest.Wait()
+				}
+				close(releaseInspect)
+				synctest.Wait()
+				require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+				live := readNodeCache(t, h)
+				switch scenario {
+				case "manual replacement":
+					require.Equal(t, []string{"content-uid"}, h.broker.inspected())
+					require.Empty(t, live.Status.Snapshots)
+					require.DirExists(t, path)
+				case "reselection":
+					require.Equal(t, []string{"content-uid"}, h.broker.inspected())
+					require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed)(live))
+					require.Empty(t, cacheRow(live, "content-uid").ArtifactUID)
+				case "status conflict":
+					require.True(t, refused.Load())
+					require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyFailed)(live))
+					h.tick(time.Minute)
+					synctest.Wait()
+					require.Equal(t, []string{"clean", "delete"}, cacheOperations(h.broker))
+					require.Empty(t, readNodeCache(t, h).Status.Snapshots)
+				}
+			})
+		})
+	}
+}
+
+func TestCacheFailedAbortBlocksFillsButAllowsOtherCopies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheFixture(true)
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		var unresolved bool
+		h.broker.stage = func(context.Context, FillRequest) (uint64, error) { unresolved = true; return 0, errCacheUnavailable }
+		h.broker.abort = func(context.Context) error { return errCacheUnavailable }
+		h.broker.clean = func(context.Context) error {
+			if unresolved {
+				return errCacheUnavailable
+			}
+			return nil
+		}
+		h.broker.delete = func(context.Context, string) error { return nil }
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "abort", "clean"}, cacheOperations(h.broker))
+		other := content.DeepCopy()
+		other.Name, other.UID, other.ResourceVersion = "other", "other", ""
+		other.Spec.Source = nil
+		other.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/content-uid/containers/main"
+		require.NoError(t, h.client.Create(t.Context(), other))
+		writeManagedCopy(t, h.broker.basePath, "other", "content-uid", "main")
+		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
+			s := o.Spec.Snapshots[0]
+			s.ContentName, s.ContentUID = "other", "other"
+			o.Spec.Snapshots = append(o.Spec.Snapshots, s)
+		})
+		synctest.Wait()
+		row := cacheRow(readNodeCache(t, h), "other")
+		require.NotNil(t, row)
+		require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, row.State)
+		require.Equal(t, "content-uid", row.ArtifactUID)
+		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = o.Spec.Snapshots[:1] })
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "abort", "clean", "delete"}, cacheOperations(h.broker))
+		require.Equal(t, "other", h.broker.recorded()[4].uid)
+		h.tick(time.Minute)
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "abort", "clean", "delete", "clean"}, cacheOperations(h.broker))
+		unresolved = false
+		h.broker.stage = nil
+		h.tick(time.Minute)
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "abort", "clean", "delete", "clean", "clean", "stage", "commit"}, cacheOperations(h.broker))
+	})
+}

@@ -1553,7 +1553,7 @@ TEST(DaemonNodeCacheTest, CacheMaintenanceUsesOnlyRequestIDs)
   test::ConfigureCacheFill(fill, options.storage_root);
   CacheDaemonProcess daemon(options);
   const auto staged = CacheRequest(options, fill);
-  ASSERT_TRUE(staged && staged->has_fill_node_cache_complete());
+  ASSERT_TRUE(staged && staged->has_node_cache_fill_staged());
   fill.mutable_commit();
   const auto committed = CacheRequest(options, fill);
   ASSERT_TRUE(committed && committed->has_commit_complete());
@@ -1571,7 +1571,7 @@ TEST(DaemonNodeCacheTest, CacheMaintenanceUsesOnlyRequestIDs)
   const auto inspected = CacheRequest(options, query);
   ASSERT_TRUE(inspected);
   EXPECT_EQ(inspected->inspect_node_cache_copy_complete().state(), v1::MANAGED);
-  EXPECT_EQ(inspected->inspect_node_cache_copy_complete().size_bytes(), staged->fill_node_cache_complete().size_bytes());
+  EXPECT_EQ(inspected->inspect_node_cache_copy_complete().size_bytes(), staged->node_cache_fill_staged().size_bytes());
 
   query.set_request_id("abort-fills");
   query.mutable_abort_tracked_node_cache_fills();

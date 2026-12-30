@@ -52,7 +52,7 @@ The operator owns `spec`; the node agent owns `status`. Each list holds up to
 | `spec.snapshots` | list | Desired copies, keyed by `contentUID`. |
 | `spec.snapshots[].namespace`, `.name` | string | PodSnapshot alias shown for the copy. |
 | `spec.snapshots[].contentName`, `.contentUID` | string | Immutable source content identity. |
-| `spec.snapshots[].artifactUID` | string | Required directory UID. The operator uses the content UID for native copies and the UID in the artifact handle for imports. |
+| `spec.snapshots[].artifactUID` | string | Required source UID. The operator uses the content UID for native copies and the UID in the artifact handle for imports. |
 | `spec.snapshots[].policies` | []string | Up to four selecting policy names. |
 | `spec.snapshots[].unlistedPolicyCount` | int32 | Additional selecting policies. |
 | `spec.source` | object | Only this field authorizes a fill. Absent while the node has no grant. |
@@ -65,7 +65,7 @@ The operator owns `spec`; the node agent owns `status`. Each list holds up to
 | `status.snapshots` | list | Tracked copies, keyed by `contentUID`. |
 | `status.snapshots[].namespace`, `.name` | string | Display alias of the copy. |
 | `status.snapshots[].contentUID` | string | Content UID of the copy. |
-| `status.snapshots[].artifactUID` | string | Optional physical directory UID. Native copies use the content UID; imports use the UID in the artifact handle. |
+| `status.snapshots[].artifactUID` | string | Source UID checked or used by the agent. |
 | `status.snapshots[].state` | string | `Pending` waits for a fill or retry. `Filling` marks an admitted attempt. `Ready` can serve while selected. `Removing` authorizes cleanup. `Failed` stops automatic attempts. |
 | `status.snapshots[].reason` | string | For Failed: `SizeLimit`, `RetriesExhausted` or `Missing`. |
 | `status.snapshots[].message` | string | Last failure; limited to 256 characters. |
@@ -75,12 +75,14 @@ The operator owns `spec`; the node agent owns `status`. Each list holds up to
 | `status.snapshots[].size` | quantity | Bytes counted while Ready or Removing. |
 
 Rows and selections use the local `PodSnapshotContent` UID as the key.
-Several contents can use the same directory. If the agent checks a directory
-before the first fill and finds no usable copy, it records `Pending` with zero
+Each content has its own managed directory under that UID, even for imports.
+If the first check finds no usable copy, the agent records `Pending` with zero
 attempts and the checked `artifactUID`. A timeout leaves the check unresolved.
 
 The agent also records `artifactUID` when it starts a fill or finds an existing
 copy. It keeps the UID for `Ready`, `Removing`, and `Failed` with reason `Missing`.
+If the source lookup failed, a withdrawn copy can enter `Removing` without
+an `artifactUID`.
 
 `Pending` retries one minute after the first failure and five minutes after the
 second. The third failure gives `Failed` with `RetriesExhausted`. Cancellation

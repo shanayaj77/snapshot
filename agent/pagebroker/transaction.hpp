@@ -35,7 +35,7 @@ struct TransactionResources {
 
 struct NodeCacheFillDescriptor {
   Path fill_directory;
-  Path final_directory;
+  std::string artifact_uid;
 };
 
 class Transaction {
@@ -78,6 +78,7 @@ class Transaction {
   // Callers hold mutex() while accessing transaction state.
   std::mutex& mutex();
   State state() const;
+  bool IsTerminal() const { return state_ == State::COMMITTED || state_ == State::ABORTED; }
   void set_state(State state);
   const Descriptor& descriptor() const;
   void set_descriptor(Descriptor descriptor);

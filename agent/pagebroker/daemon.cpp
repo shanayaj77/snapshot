@@ -383,8 +383,8 @@ ResultName(const Response& response)
       return "aborted";
     case Response::kGetArtifactMetadataComplete:
       return "artifact_metadata";
-    case Response::kFillNodeCacheComplete:
-      return "node_cache_filled";
+    case Response::kNodeCacheFillStaged:
+      return "node_cache_fill_staged";
     case Response::kProbeNodeCacheCopyComplete:
       return "node_cache_copy_probed";
     case Response::kInspectNodeCacheCopyComplete:

@@ -74,9 +74,14 @@ func (w restoreArtifacts) resolveNodeCacheArtifact(podKey string, target *restor
 	if copy == nil {
 		return nil, miss
 	}
+	var cacheUID string
+	if w.nodeCacheAccess != nil {
+		cacheUID = target.LocalContentUID
+	}
 	return &restoreArtifact{
 		SnapshotName:        target.SnapshotName,
 		ContentUID:          target.ContentUID,
+		CacheContentUID:     cacheUID,
 		SourceContainerName: target.SourceContainerName,
 		Path:                copy.Path,
 		NodeCache:           true,

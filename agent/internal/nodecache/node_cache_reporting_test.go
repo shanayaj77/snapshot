@@ -202,7 +202,7 @@ func TestCacheLostFailurePatchReplyKeepsEvent(t *testing.T) {
 }
 
 func TestNodeCacheSafeFailuresFitMessageBudget(t *testing.T) {
-	for _, cause := range []error{errCacheSizeLimit, errCacheConflict, errCacheWithdrawn, errCacheLegacy, errCacheInvalidCopy, errCacheDiskFull, errCacheStorageRead, errCacheInterrupted, errCacheAccounting, context.DeadlineExceeded, errCacheUnavailable} {
+	for _, cause := range []error{errCacheSizeLimit, errCacheCopyExists, errCacheWithdrawn, errCacheLegacy, errCacheInvalidCopy, errCacheDiskFull, errCacheStorageRead, errCacheInterrupted, errCacheAccounting, context.DeadlineExceeded, errCacheUnavailable} {
 		encoded, err := json.Marshal(cacheSafeFailure(cause).Error())
 		require.NoError(t, err)
 		assert.LessOrEqual(t, len(encoded)-2, snapshotv1alpha1.NodeCacheMaxMessageLength)
@@ -423,7 +423,7 @@ func TestNodeCacheLogsChangedInspectionErrorsAndRecovery(t *testing.T) {
 		synctest.Wait()
 		for _, err := range []error{errInspectionDenied, errCacheUnavailable, nil} {
 			failure = err
-			h.tick(5 * time.Second)
+			h.tick(time.Minute)
 			synctest.Wait()
 		}
 		require.Len(t, h.broker.inspected(), 4)

@@ -104,7 +104,7 @@ data:
       nodeCacheEnabled: true
       {{- if include "snapshot.nodeCacheManaged" . }}
       nodeCacheMaxSize: {{ .Values.storage.nodeCache.maxSize | quote }}
-      nodeCacheFillTimeout: {{ get .Values.storage.nodeCache "fillTimeout" | default "2h" | quote }}
+      nodeCacheFillTimeout: {{ include "snapshot.nodeCacheFillTimeout" . | quote }}
       {{- end }}
       {{- end }}
       {{- if eq .Values.storage.type "pvc" }}

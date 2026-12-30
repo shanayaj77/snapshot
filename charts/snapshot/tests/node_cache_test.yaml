@@ -462,6 +462,26 @@ tests:
     asserts:
       - hasDocuments: {count: 0}
 
+  - it: rejects an explicit null fill timeout
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+      storage.nodeCache.fillTimeout: null
+    asserts:
+      - failedTemplate:
+          errorPattern: fillTimeout
+
+  - it: rejects an explicit empty fill timeout
+    template: templates/configmap.yaml
+    set:
+      storage.nodeCache.enabled: true
+      storage.nodeCache.maxSize: 1Gi
+      storage.nodeCache.fillTimeout: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: fillTimeout
+
   - it: refuses fillTimeout 0s
     template: templates/role.yaml
     set:

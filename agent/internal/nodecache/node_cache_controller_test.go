@@ -6,6 +6,8 @@ package nodecache
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -30,14 +33,56 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-func TestNodeCacheRecoversImportedDirectoryWithLongUID(t *testing.T) {
+func TestNodeCacheDiscoveryChecksIdentityWithoutFillContainers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		change    func(*snapshotv1alpha1.PodSnapshotContent)
+		manual    bool
+		wantState snapshotv1alpha1.NodeCacheCopyState
+	}{
+		{"duplicate containers", func(c *snapshotv1alpha1.PodSnapshotContent) {
+			c.Spec.Source.PodRef.Containers = []string{"main", "main"}
+		}, false, snapshotv1alpha1.NodeCacheCopyReady},
+		{"different content UID", func(c *snapshotv1alpha1.PodSnapshotContent) {
+			c.UID = ktypes.UID("replacement")
+		}, false, snapshotv1alpha1.NodeCacheCopyPending},
+		{"different imported directory", func(c *snapshotv1alpha1.PodSnapshotContent) {
+			c.Spec.Source = nil
+			c.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/other/containers/main"
+		}, false, snapshotv1alpha1.NodeCacheCopyPending},
+		{"manual directory", nil, true, snapshotv1alpha1.NodeCacheCopyPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				obj, content := cacheFixture(false)
+				if tc.change != nil {
+					tc.change(content)
+				}
+				h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+				path := writeManagedCopy(t, h.broker.basePath, "content-uid", "content-uid", "main")
+				if tc.manual {
+					require.NoError(t, os.Remove(filepath.Join(path, "..", "..", ".snapshot-managed")))
+				}
+				h.start()
+				h.call("clean")
+				synctest.Wait()
+				status := &snapshotv1alpha1.SnapshotNodeCache{}
+				require.NoError(t, h.client.Get(h.queryContext, client.ObjectKey{Name: obj.Name}, status))
+				require.Len(t, status.Status.Snapshots, 1)
+				assert.Equal(t, tc.wantState, status.Status.Snapshots[0].State)
+			})
+		})
+	}
+}
+
+func TestNodeCacheRecoversLocalCopyWithLongSourceUID(t *testing.T) {
 	obj, content := cacheFixture(false)
 	uid := strings.Repeat("a", 218)
 	obj.Spec.Snapshots[0].ArtifactUID = uid
 	content.Spec.Source = nil
 	content.Status.Storage.Artifacts[0].ArtifactHandle = "artifacts/" + uid + "/containers/main"
 	h := newCacheHarness(t, obj, content, interceptor.Funcs{})
-	writeManagedCopy(t, h.broker.basePath, uid, uid, "main")
+	writeManagedCopy(t, h.broker.basePath, "content-uid", uid, "main")
 	h.start()
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 	require.Equal(t, uid, cacheRow(ready, "content-uid").ArtifactUID)
@@ -52,7 +97,7 @@ func TestNodeCacheFillDurableStartAndPublication(t *testing.T) {
 	assert.Equal(t, "content-uid", request.uid)
 	assert.Equal(t, uint64(1<<20), request.request.FreeBytes)
 	assert.Equal(t, content.Spec.Storage, request.request.Binding)
-	assert.Equal(t, content.Status.Storage.Artifacts, request.request.Publications)
+	assert.Equal(t, content.Status.Storage.Artifacts, request.request.Sources)
 	assert.Positive(t, request.request.Lifetime)
 	assert.LessOrEqual(t, request.request.Lifetime, 2*time.Hour)
 	commit := h.call("commit")
@@ -272,56 +317,31 @@ func TestNodeCacheIdleWaitDoesNotPollTheAPI(t *testing.T) {
 	}
 }
 
-func TestNodeCacheIdleRetriesDoNotPollTheAPI(t *testing.T) {
-	for _, kind := range []string{"removal", "missing copy"} {
-		t.Run(kind, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				obj, content := cacheReadyFixture()
-				if kind == "removal" {
-					obj.Spec.Snapshots = nil
-				}
-				var gets atomic.Int64
-				h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
-						gets.Add(1)
-					}
-					return cl.Get(ctx, key, obj, opts...)
-				}})
-				h.broker.delete = func(context.Context, string) error { return errCacheCopyInUse }
-				h.start()
-				h.call("clean")
-				synctest.Wait()
-				delay := 5 * time.Second
-				if kind == "removal" {
-					h.call("delete")
-					for _, step := range []time.Duration{time.Second, 2 * time.Second} {
-						h.clock.Step(step)
-						synctest.Wait()
-					}
-					require.Equal(t, []string{"clean", "delete", "delete", "delete"}, cacheOperations(h.broker))
-					delay = 3 * time.Second
-				} else {
-					h.broker.probe = func(context.Context, string, string) (CopyState, error) { return CopyUnknown, errInspectionDenied }
-					access := h.controller.RestoreAccess()
-					observed := access.Lookup("content-uid")
-					h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots[0].Name = "another-alias" })
-					synctest.Wait()
-					access.ReportMissing(observed, "main")
-					synctest.Wait()
-				}
-				before := gets.Load()
-				for elapsed := time.Second; elapsed < delay; elapsed += time.Second {
-					h.clock.Step(time.Second)
-					synctest.Wait()
-				}
-				assert.Equal(t, before, gets.Load(), "deferred work must not trigger API polling")
-				h.clock.Step(time.Second)
-				synctest.Wait()
-				assert.Greater(t, gets.Load(), before, "work must retry at its deadline")
-				if kind == "removal" {
-					assert.Equal(t, []string{"clean", "delete", "delete", "delete", "delete"}, cacheOperations(h.broker))
-				}
-			})
-		})
-	}
+func TestNodeCacheIdleRemovalDoesNotPollTheAPI(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		obj, content := cacheReadyFixture()
+		obj.Spec.Snapshots = nil
+		var gets atomic.Int64
+		h := newCacheHarness(t, obj, content, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
+				gets.Add(1)
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}})
+		h.broker.delete = func(context.Context, string) error { return errCacheCopyInUse }
+		h.start()
+		h.call("clean")
+		synctest.Wait()
+		h.call("delete")
+		before := gets.Load()
+		for elapsed := time.Second; elapsed < time.Minute; elapsed += time.Second {
+			h.clock.Step(time.Second)
+			synctest.Wait()
+		}
+		assert.Equal(t, before, gets.Load(), "deferred work must not trigger API polling")
+		h.clock.Step(time.Second)
+		synctest.Wait()
+		assert.Greater(t, gets.Load(), before, "work must retry at its deadline")
+		assert.Equal(t, []string{"clean", "delete", "delete"}, cacheOperations(h.broker))
+	})
 }

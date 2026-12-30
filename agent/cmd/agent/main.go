@@ -108,9 +108,6 @@ func main() {
 	}
 	stores, shutdownStores := startStoreSource(groupCtx, clients.Dynamic)
 	defer shutdownStores()
-	if !snapshotstore.WaitSynced(groupCtx, stores, storeSyncTimeout) {
-		agentLog.Info("SnapshotStore objects are not read; bound operations wait for store availability", "waited", storeSyncTimeout)
-	}
 	resolver := newStoreResolver(cfg, clients, stores)
 	nodeController, cacheController := newNodeControllers(cfg, rt, clients, resolver, rootLog)
 	if podGroups.enabled {
@@ -123,8 +120,8 @@ func main() {
 	}
 	// The controllers and registered plugin run until shutdown. An early exit
 	// stops their siblings so the DaemonSet can restart the agent.
-	// The plugin registers before the controller runs, so every restore knows
-	// whether the node has the restore proxy.
+	// Register before waiting for SnapshotStore. NRI can only install the
+	// restore proxy when the runtime creates the container.
 	plugin := nri.NewPlugin(nodeController, rootLog.WithName("nri"), os.Getenv(nri.HostNamespaceEnv))
 	if err := plugin.Start(groupCtx); err != nil {
 		agentLog.Error(err, "Restoring without the restore proxy: restore containers keep their own command as PID 1")
@@ -133,6 +130,9 @@ func main() {
 		group.Go(func() error {
 			return untilShutdown(rootCtx, "NRI plugin", plugin.Wait(groupCtx))
 		})
+	}
+	if !snapshotstore.WaitSynced(groupCtx, stores, storeSyncTimeout) {
+		agentLog.Info("SnapshotStore objects are not read; bound operations wait for store availability", "waited", storeSyncTimeout)
 	}
 	group.Go(func() error {
 		return untilShutdown(rootCtx, "snapshot node controller", nodeController.Run(groupCtx))

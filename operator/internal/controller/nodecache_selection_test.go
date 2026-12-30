@@ -302,7 +302,31 @@ func TestSnapshotSelectionsAreIndependentAcrossNodes(t *testing.T) {
 	require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "model", "c", "shared")}, b.Snapshots)
 }
 
-func TestNodeCacheImportedDirectory(t *testing.T) {
+func TestNodeCacheImportsShareOnlyTheSourceUID(t *testing.T) {
+	node := cacheNode("node-a", nil)
+	policy := cachePolicy("p", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"})
+	a, b := readyContent("a"), readyContent("b")
+	for _, content := range []*snapshotv1alpha1.PodSnapshotContent{&a, &b} {
+		content.Spec.Source = nil
+		content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "artifacts/source/containers/main"}}}
+	}
+	first, second := boundSnapshot("team-a", "first", "a", nil), boundSnapshot("team-a", "second", "b", nil)
+	alias := boundSnapshot("team-a", "alias", "a", nil)
+	cl := nodeCacheClient(t, &node, &policy, &first, &second, &alias, &a, &b).Build()
+	_, err := reselectionReconciler(cl).Reconcile(t.Context(), nodeCachePass)
+	require.NoError(t, err)
+	obj, err := getNodeCache(t, cl, node.Name)
+	require.NoError(t, err)
+	require.Len(t, obj.Spec.Snapshots, 2)
+	var ids []string
+	for _, entry := range obj.Spec.Snapshots {
+		require.Equal(t, "source", entry.ArtifactUID)
+		ids = append(ids, entry.ContentUID)
+	}
+	require.ElementsMatch(t, []string{"uid-a", "uid-b"}, ids)
+}
+
+func TestNodeCacheImportedSourceUID(t *testing.T) {
 	maxUID := strings.Repeat("a", 256)
 	for _, tc := range []struct{ handle, want string }{
 		{"artifacts/original/containers/main", "original"},
@@ -361,7 +385,7 @@ func TestNodeCacheRequeuesRepairedArtifactHandle(t *testing.T) {
 	require.False(t, queuesNodeCacheUpdate(t, r, after, after.DeepCopy()))
 }
 
-func TestNodeCacheInvalidImportDoesNotBorrowAnotherDirectory(t *testing.T) {
+func TestNodeCacheInvalidImportDoesNotBorrowAnotherSource(t *testing.T) {
 	for _, byName := range []bool{false, true} {
 		t.Run(fmt.Sprintf("nameChanged=%t", byName), func(t *testing.T) {
 			node := cacheNode("n1", nil)

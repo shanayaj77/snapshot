@@ -37,13 +37,8 @@ const (
 	cacheShutdownTimeout = 5 * time.Second
 	// cacheRetryInterval is the delay after a failed API read or status write.
 	cacheRetryInterval = time.Second
-	// Retry an inconclusive PageBroker inspection after this delay.
-	cacheProbeRetryInterval = 5 * time.Second
-	// cacheCleanRetryMax caps the delay between failed startup cleanups.
-	cacheCleanRetryMax = time.Minute
-	// cacheRemovalRetryMaxSteps caps the delay between failed removals, in
-	// steps of cacheRetryInterval.
-	cacheRemovalRetryMaxSteps = 30
+	// Failed local work shares one retry time across the node.
+	cacheLocalRetryInterval = time.Minute
 	// cacheFirstRetryDelay and cacheLaterRetryDelay are the waits after the
 	// first and the second failed fill.
 	cacheFirstRetryDelay = time.Minute
@@ -52,11 +47,11 @@ const (
 	cacheCleanKey = "/clean"
 )
 
-type localRetry struct {
-	kind      opKind
+type localFailure struct {
 	lastError string
-	failures  int
-	notBefore time.Time
+	deferred  bool
+	purpose   inspectionPurpose
+	kind      opKind
 }
 
 // Run owns the state for one node. One fill can run alongside a local operation.
@@ -85,20 +80,17 @@ type Controller struct {
 	lastRead time.Time
 	// cleaned is true when PageBroker holds no fill of an earlier run.
 	cleaned bool
+	// An unconfirmed Abort blocks further fills and checks of this content.
+	drainUID string
 	// fill and local are the running fill and the running short operation.
 	fill, local *operation
-	// finished holds the results that the status does not show yet.
-	finished []outcome
-	// unconfirmed is a fill whose Filling row was written without a reply.
-	unconfirmed *operation
-	// A withdrawn fill can still publish. Remember it until inspection settles the row.
-	withdrawn *operation
-	// retries delay failed local work separately from fill attempts.
-	retries map[string]localRetry
-	// lastRemoved makes removals take turns.
-	lastRemoved string
-	// After a timeout, give a due removal a turn before another inspection retry.
-	inspectionTimedOut bool
+	// finished holds completion actions for the next pass.
+	finished []action
+	// A failed Commit can still have published. Keep its cause until inspection.
+	commitFailure *commitFailure
+	// Local failures share a retry time. Retain errors to log changes and recovery.
+	failures map[string]localFailure
+	retryAt  time.Time
 	// API reads and writes retry independently of local work.
 	readError, writeError string
 }
@@ -123,9 +115,9 @@ func New(cfg Config, clk clock.WithTicker, live client.Client, dynamicClient dyn
 		broker:         broker,
 		wake:           make(chan struct{}, 1),
 		done:           make(chan outcome, 2),
-		retries:        make(map[string]localRetry),
+		failures:       make(map[string]localFailure),
 	}
-	c.view = &restoreView{notify: c.wakeController, pending: make(map[missingPath]*missingReport)}
+	c.view = &restoreView{notify: c.wakeController}
 	return c
 }
 
@@ -240,57 +232,58 @@ func (c *Controller) reconcile(ctx context.Context) time.Duration {
 		}
 	}
 	c.updateCacheView(ctx, obj)
-	for ctx.Err() == nil {
-		// A status write returns the object that the next pass starts from.
-		written, wait := c.reconcileNodeCache(ctx, obj)
-		if written == nil {
-			return wait
+	for obj != nil && ctx.Err() == nil {
+		now := c.clock.Now()
+		next := obj.DeepCopy()
+		var work plannedWork
+		actions := c.evaluate(obj)
+		for _, a := range actions {
+			c.handleAction(next, &work, a, now)
 		}
-		obj = written
+
+		// A failed patch must not start new work.
+		changed, err := c.write(ctx, obj, next, now)
+		report(ctx, "write", err, &c.writeError)
+		if err != nil {
+			c.keepResultsForRetry(work.fill)
+			return cacheRetryInterval
+		}
+		c.finished = nil
+		if changed {
+			c.updateCacheView(ctx, next)
+		}
+		c.startPlannedWork(ctx, next, work.local, work.fill)
+		if !changed {
+			// Give untried copies a turn before repeating slow checks.
+			if c.local == nil && !c.retryAt.IsZero() && !now.Before(c.retryAt) {
+				c.retryAt = time.Time{}
+				for key, failure := range c.failures {
+					failure.deferred = false
+					c.failures[key] = failure
+				}
+				continue
+			}
+			return c.nextWakeDelay(obj, now, work.waitForFill)
+		}
+		// Reuse the accepted patch response for the next pass.
+		obj = next
 	}
 	return 0
 }
 
-func (c *Controller) reconcileNodeCache(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache) (*snapshotv1alpha1.SnapshotNodeCache, time.Duration) {
-	if obj == nil {
-		return nil, 0
-	}
-	now := c.clock.Now()
-	next := obj.DeepCopy()
-	var work plannedWork
-	for _, a := range c.evaluate(obj, now) {
-		c.handleAction(ctx, next, &work, a, now)
-	}
-	return c.writeAndStart(ctx, obj, next, work, now)
-}
-
-// Start new work only after status confirms the plan.
-func (c *Controller) writeAndStart(ctx context.Context, obj, next *snapshotv1alpha1.SnapshotNodeCache,
-	work plannedWork, now time.Time,
-) (*snapshotv1alpha1.SnapshotNodeCache, time.Duration) {
-	changed, err := c.write(ctx, obj, next, now)
-	report(ctx, "write", err, &c.writeError)
-	if err != nil {
-		c.keepResultsForRetry(work.fill)
-		return nil, cacheRetryInterval
-	}
-	c.finished = nil
-	if changed {
-		c.updateCacheView(ctx, next)
-	}
-	c.startPlannedWork(ctx, next, work.local, work.fill)
-	if changed {
-		return next, 0
-	}
-	return nil, c.nextWakeDelay(obj, now, work.waitForStore)
-}
-
-// Repeat inspections on retry. A lost reply may mean Kubernetes already recorded Filling.
+// No worker started after a failed write. If the next read shows Filling,
+// apply a cancellation before planning again. A fresh grant can start immediately.
 func (c *Controller) keepResultsForRetry(fill *operation) {
-	c.finished = slices.DeleteFunc(c.finished, func(result outcome) bool {
-		return result.op.kind == opInspect || result.op.kind == opFill && c.superseded(result.op)
+	c.finished = slices.DeleteFunc(c.finished, func(a action) bool {
+		if a.kind != actionFillFinished || fill == nil {
+			return a.kind == actionCopiesChecked
+		}
+		// Repeated write failures need only one cancellation for this copy.
+		return a.result.fill == fillCancelled && sameSelection(&a.result.op.snapshot, &fill.snapshot)
 	})
-	c.unconfirmed = fill
+	if fill != nil {
+		c.finished = append(c.finished, action{kind: actionFillFinished, result: &outcome{op: fill, fill: fillCancelled}})
+	}
 }
 
 // Workers can start once the status confirms the plan.
@@ -312,14 +305,6 @@ func (c *Controller) startPlannedWork(ctx context.Context, next *snapshotv1alpha
 	}
 }
 
-// A new publication can satisfy other selections that share this directory.
-// Recheck them without resetting the retry history of failed attempts.
-func recheckSharedCopies(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) {
-	obj.Status.Snapshots = slices.DeleteFunc(obj.Status.Snapshots, func(row snapshotv1alpha1.NodeCacheSnapshotStatus) bool {
-		return checkedPending(&row) && row.ArtifactUID == uid
-	})
-}
-
 // read returns nil when the node has no node cache object.
 func (c *Controller) read(ctx context.Context) (*snapshotv1alpha1.SnapshotNodeCache, error) {
 	readCtx, cancel := context.WithTimeout(ctx, cacheReadTimeout)
@@ -337,14 +322,13 @@ func (c *Controller) read(ctx context.Context) (*snapshotv1alpha1.SnapshotNodeCa
 
 // Publish the latest object to restores and discard state for copies that are gone.
 func (c *Controller) updateCacheView(ctx context.Context, obj *snapshotv1alpha1.SnapshotNodeCache) {
-	previous := c.view.object.Load()
-	c.view.object.Store(obj)
+	previous := c.view.object.Swap(obj)
 	var uid ktypes.UID
 	if obj != nil {
 		uid = obj.UID
 	}
-	if c.withdrawn != nil && (uid != c.cacheUID || obj == nil || c.withdrawn.fillingRow(obj) == nil) {
-		c.withdrawn = nil
+	if failed := c.commitFailure; failed != nil && (obj == nil || fillingRow(obj, failed.contentUID, failed.artifactUID) == nil) {
+		c.commitFailure = nil
 	}
 	if uid != c.cacheUID {
 		c.onNodeCacheReplaced(uid)
@@ -352,9 +336,7 @@ func (c *Controller) updateCacheView(ctx context.Context, obj *snapshotv1alpha1.
 		c.emitTransitions(ctx, previous, obj)
 	}
 	if obj == nil {
-		c.view.mu.Lock()
-		clear(c.view.pending)
-		c.view.mu.Unlock()
+		c.view.drainMissing()
 		return
 	}
 	c.forgetOldChecks(previous, obj)
@@ -362,64 +344,53 @@ func (c *Controller) updateCacheView(ctx context.Context, obj *snapshotv1alpha1.
 
 // A replacement or deletion cancels the old grant. Cleanup still belongs to this node.
 func (c *Controller) onNodeCacheReplaced(uid ktypes.UID) {
+	if c.local != nil && c.local.kind == opInspect {
+		c.local.cancel(errCacheReplaced)
+	}
 	if c.fill != nil {
 		c.onFillWithdrawn()
 	}
-	c.cacheUID, c.finished, c.unconfirmed = uid, nil, nil
-	c.lastRemoved = ""
-	c.inspectionTimedOut = false
+	c.cacheUID, c.finished, c.commitFailure = uid, nil, nil
 	c.writeError = ""
-	maps.DeleteFunc(c.retries, func(key string, _ localRetry) bool { return key != cacheCleanKey })
+	if !c.failures[cacheCleanKey].deferred {
+		c.retryAt = time.Time{}
+	}
+	maps.DeleteFunc(c.failures, func(key string, _ localFailure) bool { return key != cacheCleanKey })
 }
 
 func (c *Controller) forgetOldChecks(previous, obj *snapshotv1alpha1.SnapshotNodeCache) {
-	maps.DeleteFunc(c.retries, func(key string, _ localRetry) bool {
-		return key != cacheCleanKey && cacheRow(obj, key) == nil &&
-			(cacheSelection(obj, key) == nil || selectionChanged(previous, obj, key))
+	maps.DeleteFunc(c.failures, func(key string, _ localFailure) bool {
+		if key == cacheCleanKey {
+			return false
+		}
+		selected := cacheSelection(obj, key)
+		// A full table blocks new rows until the next status change.
+		if cacheRow(obj, key) == nil && (selected == nil || len(obj.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots) {
+			return true
+		}
+		old := cacheSelection(previous, key)
+		return old != nil && selected != nil && !sameSelection(old, selected)
 	})
 }
 
-func selectionChanged(previous, current *snapshotv1alpha1.SnapshotNodeCache, uid string) bool {
-	if previous == nil {
-		return false
-	}
-	a, b := cacheSelection(previous, uid), cacheSelection(current, uid)
-	return a != nil && b != nil && (a.ArtifactUID != b.ArtifactUID || a.ContentName != b.ContentName)
-}
-
-// nextWakeDelay returns the time to the earliest deadline, or zero if none is due.
-func (c *Controller) nextWakeDelay(obj *snapshotv1alpha1.SnapshotNodeCache, now time.Time, waitForStore bool) time.Duration {
-	var next time.Time
-	by := func(at time.Time) {
-		if at.After(now) && (next.IsZero() || at.Before(next)) {
-			next = at
+// A status change moves the heartbeat, but never postpones local retries.
+func (c *Controller) nextWakeDelay(obj *snapshotv1alpha1.SnapshotNodeCache, now time.Time, waitForFill bool) time.Duration {
+	var wait time.Duration
+	if c.local == nil {
+		if !waitForFill && len(c.failures) == 0 {
+			c.retryAt = time.Time{}
+		} else if waitForFill && c.retryAt.IsZero() {
+			c.retryAt = now.Add(cacheLocalRetryInterval)
+		}
+		if !c.retryAt.IsZero() {
+			wait = c.retryAt.Sub(now)
 		}
 	}
-	for uid, retry := range c.retries {
-		if uid != cacheCleanKey && len(obj.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots && cacheRow(obj, uid) == nil {
-			continue
-		}
-		by(retry.notBefore)
-	}
-	if grant := cacheGrant(obj); grant != nil {
-		row := cacheRow(obj, grant.ContentUID)
-		// Only an unrelated removal can run alongside a new fill.
-		if waitForStore && canFillAlongside(grant, c.local, nil) {
-			by(now.Add(cacheProbeRetryInterval))
-		}
-		if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyPending {
-			by(cacheRetryAt(row))
-		}
-		if c.heartbeatAllowed(obj) {
-			last := now
-			if obj.Status.UpdatedAt != nil {
-				last = obj.Status.UpdatedAt.Time
-			}
-			by(last.Add(cacheHeartbeat))
+	if c.heartbeatAllowed(obj) && obj.Status.UpdatedAt != nil {
+		heartbeat := obj.Status.UpdatedAt.Add(cacheHeartbeat).Sub(now)
+		if wait == 0 || heartbeat < wait {
+			return heartbeat
 		}
 	}
-	if next.IsZero() {
-		return 0
-	}
-	return next.Sub(now)
+	return wait
 }

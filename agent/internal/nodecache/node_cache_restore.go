@@ -4,11 +4,6 @@
 package nodecache
 
 import (
-	"cmp"
-	"context"
-	"errors"
-	"maps"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -23,7 +18,7 @@ type restoreView struct {
 	notify func()
 
 	mu      sync.Mutex
-	pending map[missingPath]*missingReport
+	pending map[string]localcopy.Decision
 }
 
 // RestoreAccess returns the view that restores read.
@@ -52,127 +47,38 @@ func (v *restoreView) Lookup(contentUID string) localcopy.Decision {
 	return decision
 }
 
-// A heartbeat changes the object version even when the same copy stays Ready.
-func sameReadyCopy(observed, current localcopy.Decision) bool {
-	observed.ResourceVersion = current.ResourceVersion
-	return observed.Ready && observed == current
-}
-
-type missingPath struct {
-	uid, container string
-}
-
-type missingReport struct {
-	observed   localcopy.Decision
-	needsProbe bool
-}
-
-// Coalesce concurrent reports without losing the name of a missing container.
-func (v *restoreView) ReportMissing(observed localcopy.Decision, container string) {
+// Multiple restores can report the same copy. A stale observation must
+// never replace a report for a newer version of the copy.
+func (v *restoreView) ReportMissing(observed localcopy.Decision) {
 	v.mu.Lock()
-	if container == "" || !sameReadyCopy(observed, v.Lookup(observed.ContentUID)) {
+	if !observed.Ready || observed.ResourceVersion == "" || observed != v.Lookup(observed.ContentUID) {
 		v.mu.Unlock()
 		return
 	}
-	path := missingPath{uid: observed.ContentUID, container: container}
-	// Replacing the report keeps a newer miss safe from an older probe.
-	previous := v.pending[path]
-	v.pending[path] = &missingReport{observed: observed, needsProbe: previous != nil && previous.needsProbe}
+	if v.pending == nil {
+		v.pending = make(map[string]localcopy.Decision)
+	}
+	v.pending[observed.ContentUID] = observed
 	v.mu.Unlock()
 	v.notify()
 }
 
-// Copy the keys under the lock. The handler reads the latest report for each key.
-func (v *restoreView) pendingPaths() []missingPath {
-	v.mu.Lock()
-	paths := slices.Collect(maps.Keys(v.pending))
-	v.mu.Unlock()
-	slices.SortFunc(paths, func(a, b missingPath) int {
-		return cmp.Or(cmp.Compare(a.uid, b.uid), cmp.Compare(a.container, b.container))
-	})
-	return paths
-}
-
-// Only a fresh report can skip a probe. A failed write requires a probe on retry.
-func (c *Controller) onCopyMissing(next *snapshotv1alpha1.SnapshotNodeCache, path missingPath) {
-	c.view.mu.Lock()
-	defer c.view.mu.Unlock()
-	report := c.view.pending[path]
-	if report == nil {
-		return
-	}
-	current := c.view.Lookup(path.uid)
-	if !sameReadyCopy(report.observed, current) {
-		delete(c.view.pending, path)
-		return
-	}
-	if report.needsProbe {
-		return
-	}
-	report.needsProbe = true
-	if current.ResourceVersion == "" || report.observed.ResourceVersion != current.ResourceVersion {
-		return
-	}
-	if !c.cleaned || c.directoryBusy(current.ArtifactUID) {
-		return
-	}
-	row := cacheRow(next, path.uid)
-	if row == nil || row.State != snapshotv1alpha1.NodeCacheCopyReady {
-		return
-	}
-	markCopyMissing(row)
-}
-
-// A different content can publish or remove the same directory.
-func (c *Controller) directoryBusy(uid string) bool {
-	if c.fill != nil && c.fill.snapshot.ArtifactUID == uid {
-		return true
-	}
-	// A finished operation can still be waiting for its status write.
-	for _, row := range c.view.object.Load().Status.Snapshots {
-		if (row.State == snapshotv1alpha1.NodeCacheCopyFilling || row.State == snapshotv1alpha1.NodeCacheCopyRemoving) && cacheRowArtifactUID(&row) == uid {
-			return true
-		}
-	}
-	return c.local != nil && c.local.kind == opRemove && cacheRowArtifactUID(&c.local.row) == uid
-}
-
-// Pick one container per copy. Reports received after the pass started
-// wait for the next wake so the controller can validate them first.
-func (v *restoreView) nextMiss(uid string) (string, *missingReport) {
+// Take each report once. A later restore can report a miss again if the
+// status write fails. Reports received during the write wait for the next pass.
+func (v *restoreView) drainMissing() map[string]localcopy.Decision {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	for path, report := range v.pending {
-		if path.uid == uid && report.needsProbe {
-			return path.container, report
-		}
-	}
-	return "", nil
+	pending := v.pending
+	v.pending = nil
+	return pending
 }
 
-// Recheck only the reported container when the original observation may be stale.
-func (c *Controller) inspectMissing(ctx context.Context, target inspection) finding {
-	probeCtx, cancel := context.WithTimeout(ctx, cacheBrokerCallTimeout)
-	defer cancel()
-	state, err := c.broker.Probe(probeCtx, target.artifactUID, target.container)
-	switch {
-	case probeCtx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded):
-		return finding{CopyStatus: CopyStatus{State: CopyUnknown}, err: errInspectionTimeout}
-	case err != nil:
-		return finding{CopyStatus: CopyStatus{State: CopyUnknown}, err: err}
-	case state == CopyAbsent || state == CopyPresent || state == CopyRemoving:
-		return finding{CopyStatus: CopyStatus{State: state}}
-	default:
-		return finding{CopyStatus: CopyStatus{State: CopyUnknown}, err: errCacheUnavailable}
+func (c *Controller) onCopyMissing(next *snapshotv1alpha1.SnapshotNodeCache, observed localcopy.Decision) {
+	if observed != c.view.Lookup(observed.ContentUID) {
+		return
 	}
-}
-
-// A probe can only dismiss the report it started with.
-func (v *restoreView) resolveMiss(target inspection) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	path := missingPath{uid: target.uid, container: target.container}
-	if v.pending[path] == target.report {
-		delete(v.pending, path)
+	row := cacheRow(next, observed.ContentUID)
+	if row != nil && row.State == snapshotv1alpha1.NodeCacheCopyReady {
+		markCopyMissing(row)
 	}
 }
