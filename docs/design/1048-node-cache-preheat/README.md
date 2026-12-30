@@ -256,18 +256,23 @@ that content. A policy selects that `PodSnapshot` like any other. To fill
 the copy before users create their own snapshots, an administrator creates
 one such `PodSnapshot` and names it in the policy.
 
-The coordinator records the directory UID of each copy in
-`spec.snapshots[].artifactUID`. For a native copy, this is the content UID.
+Each node uses the local `PodSnapshotContent` UID (`contentUID`) for its
+managed directory. Policies that select the same content share one copy.
+Imports with the same store and artifact handles reuse one content.
+Distinct content UIDs require separate downloads and disk space. With room for only one, the second fill can fail with
+`SizeLimit`.
 
-For imported content, the artifact handle names the original content UID
-in `artifacts/<uid>/containers/<container>`. The controller uses this UID
-for the cache directory. At restore, the agent checks the manifest against
-this UID and the requested container. The check of SNEP-1001 does not change.
+The coordinator records the source UID in `spec.snapshots[].artifactUID`.
+Native content uses its own UID. For an import, the coordinator reads the
+original UID from `artifacts/<uid>/containers/<container>` in the handle.
+The source UID can contain up to 256 ASCII characters. The local UID has
+at most 36 characters. The agent validates the manifest against the source
+UID and container, even when it opens a copy under a different local UID.
 
-The directory UID can contain up to 256 ASCII characters. The temporary
-name `<uid>.<transaction-id>` must also fit the node filesystem. With a
-255-byte filename limit and a 36-byte transaction ID, a fill can use up to
-218 bytes for the UID. PageBroker rejects a fill if the name is too long.
+Before switching between shared and independent managed directories,
+withdraw the policies and wait for the current agents to finish removals.
+Use an empty cache root if untracked copies remain. Restore the policies
+after all agents use the same layout.
 
 ### Fill Queue
 
@@ -324,14 +329,18 @@ the snapshot store.
 ### Fill
 
 PageBroker uses these paths under the node cache root. Every `<uid>` is the
-UID of the `PodSnapshotContent`. For an imported content, it is the UID in
-the artifact handle ([Selecting Copies](#selecting-copies)).
+UID of the local `PodSnapshotContent`, including for an import.
 
 | Path | Meaning |
 | --- | --- |
 | `.fill/<uid>.<transaction-id>` | Private work for one fill attempt. |
 | `artifacts/<uid>` | The only location a restore can use. |
 | `.delete/<uid>` | An authorized removal awaiting cleanup. Every retry uses this path. |
+
+Before filling, the agent checks the local directory. It reports a managed
+copy with a matching source as `Ready`. For an absent or unusable copy it
+records `Pending` with zero attempts and the checked source UID. An
+inconclusive check waits for a retry.
 
 A fill goes like this:
 
@@ -356,7 +365,7 @@ A fill goes like this:
    to `artifacts/<uid>`. It never replaces an existing copy or publishes
    while `.delete/<uid>` remains.
 7. The cache controller reports the copy as `Ready`, with its size and the
-   UID of its directory.
+   source UID.
 
 Illustration I2 shows the steps.
 
@@ -367,7 +376,7 @@ sequenceDiagram
     participant Store as Snapshot store
     participant Cache as Node cache
     Note over CC: 1. Record Filling, then start the timeout
-    CC->>PB: 1. Fill the copy of this PodSnapshotContent
+    CC->>PB: 1. Stage the source under the local content UID
     Store->>PB: 2. List of files and their sizes
     Note over PB: 3. Refuse a copy that does not fit the size limit
     Store->>PB: 4. Files
@@ -385,7 +394,7 @@ A restore never sees a partial copy, because the copy appears under
 directory.
 
 After a restart or a lost commit reply, the controller asks PageBroker to
-inspect the artifact UID directly. PageBroker checks the ownership marker
+inspect the local content directory. PageBroker checks the ownership marker
 and directory layout. It reports the copy state and, for a managed copy,
 the size. The controller can then recover the copy as `Ready` without
 downloading it again. A manual copy blocks the fill and stays in place.
@@ -399,8 +408,7 @@ ownership.
 
 - **What counts:** `status.used` includes `Ready` and `Removing` copies.
   The cache controller keeps the size and `artifactUID` until cleanup ends,
-  even while the files are under `.delete/`. It counts a shared directory
-  once per copy. Other files on the same disk do not count.
+  even while the files are under `.delete/`. It counts each local copy once. Other files on the same disk do not count.
 - **A copy that does not fit:** is `Failed` with the reason `SizeLimit`.
   When another copy is removed from the node, or the size limit changes,
   the cache controller removes these entries from the status, and the
@@ -457,12 +465,12 @@ under `.delete/` without a new selection decision. The coordinator follows
 the same principle
 ([Selecting Copies](#selecting-copies)).
 
-The status records the UID of the directory of each copy, so the cache
-controller finds the directory after the content is deleted. Two contents
-can name one directory, for example an imported content and the content that
-took the snapshot. When another copy in `spec.snapshots` has the same
-directory, the cache controller keeps the directory and only removes the
-status row.
+The status row retains `contentUID` after the content is deleted. Removing an
+import leaves every other local copy and the source checkpoint untouched.
+When a withdrawn row has reason `Missing` or `RetriesExhausted`, PageBroker
+checks the local directory. A managed copy enters normal removal with its
+measured size. An absent or manual copy needs no deletion. If the check
+fails, the controller retains the row and retries.
 
 The controller cancels an active fill when it sees that the coordinator
 withdrew the source. It does not read the assignment again before commit.
@@ -525,12 +533,15 @@ fill work has stopped.
   deleted can still hold copies. The controller recovers managed copies
   that a policy selects again. It leaves the others on disk.
 - **Full disk:** A fill that cannot write fails ([Fill](#fill)).
-- **Manually deleted copy:** The status reports the copy as `Ready` until a
-  restore on the node does not find it. The restore reads the snapshot
-  store. The cache controller sets the copy to `Failed` with the reason
-  `Missing`, and emits a `CopyMissing` event. Snapshot does not fill the
-  copy again automatically. The administrator fills it again with the retry
-  in [Fill](#fill).
+- **Manually deleted copy:** If a restore cannot find a selected `Ready`
+  copy, it reads the snapshot store and reports the missing copy to the
+  cache controller. The controller discards the report if the node cache
+  object changed or the copy is no longer selected and Ready. Otherwise,
+  the controller sets the copy to `Failed` with reason `Missing` and emits
+  `CopyMissing`. If the status write fails, it does not retry the report.
+  The copy can remain `Ready` and count toward the size limit until another
+  restore reports it missing. Snapshot does not refill the copy automatically.
+  To retry, follow the steps in [Fill](#fill).
 
 ### API
 
@@ -630,9 +641,9 @@ status:
 | --- | --- | --- |
 | `spec.snapshots` | list, at most 500 entries | The copies that the node should hold. |
 | `spec.snapshots[].namespace`, `.name` | string, required | The `PodSnapshot` that the copy is listed under. |
-| `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
+| `spec.snapshots[].contentUID` | string, required | Local content UID and managed directory name. |
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The cache controller reads it to fill the copy. |
-| `spec.snapshots[].artifactUID` | string, required, at most 256 characters | UID of the directory. Native copies use `contentUID`. Imports use the UID in the artifact handle. |
+| `spec.snapshots[].artifactUID` | string, required, at most 256 characters | Source UID. For imports, this is the UID in the artifact handle. |
 | `spec.snapshots[].policies` | list of string, 1 to 4 entries | Names of the policies that select this copy for the node, in name order. When more than 4 policies select it, the first 4. |
 | `spec.snapshots[].unlistedPolicyCount` | integer | Policies that select this copy beyond the 4 names. |
 | `spec.source` | object, optional | Set while the node may fill one selected copy. |
@@ -643,10 +654,10 @@ status:
 | `status.updatedAt` | time | Time of any status write, including a heartbeat permitted by [Fill Queue](#fill-queue). |
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
 | `status.maxSize` | quantity | The configured size limit. |
-| `status.snapshots` | list, at most 500 entries | One entry for each copy that the node holds or tried to fill, including a copy that is being removed, with `contentUID` as the key. |
+| `status.snapshots` | list, at most 500 entries | One entry for each copy that the node holds or tried to fill, including checked and removing copies, keyed by `contentUID`. |
 | `status.snapshots[].namespace`, `.name` | string | The `PodSnapshot` that the copy is listed under. |
-| `status.snapshots[].contentUID` | string | UID of the `PodSnapshotContent`. |
-| `status.snapshots[].artifactUID` | string, optional, at most 256 characters | Physical directory UID. Native copies use `contentUID`; imports use the artifact handle UID. Recorded when resolved for `Filling`; retained for `Ready`, `Removing`, and `Failed` with reason `Missing`. Other failures can omit it. |
+| `status.snapshots[].contentUID` | string | Local content UID and managed directory name. |
+| `status.snapshots[].artifactUID` | string, optional, at most 256 characters | Source UID checked before a first fill or recorded for a copy. It can differ from the directory name. |
 | `status.snapshots[].state` | enum | `Pending` waits for a fill or retry. `Filling` marks an active attempt. `Ready` is available while selected. `Removing` marks removal in progress. `Failed` stops automatic attempts. |
 | `status.snapshots[].lastTransitionTime` | time, optional | When the agent first recorded the current state. Heartbeats and other updates to the same state leave it unchanged. |
 | `status.snapshots[].reason` | enum | Only with `Failed`: `SizeLimit`, `RetriesExhausted`, or `Missing`. |
@@ -749,7 +760,7 @@ namespace.
 | `CopyReady` | Normal | A fill ended, and the copy is in the node cache. |
 | `CopyFailed` | Warning | A fill attempt failed or was refused. The message gives the cause and the attempt number. |
 | `CopyRemoved` | Normal | The copy was deleted from the node. |
-| `CopyMissing` | Warning | A restore found no copy for a snapshot that the node cache object reports as `Ready`. |
+| `CopyMissing` | Warning | The cache controller marked a copy as `Missing` after a restore could not find it. |
 
 The `RestoreSourceSelected` event of SNEP-1001 gains one reason for reading
 the snapshot store: the copy is being removed.
@@ -778,10 +789,9 @@ by two policies lists both names.
 
 Agent tests use a fake PageBroker for fill and removal. They check that
 only state changes update `lastTransitionTime` and an interrupted fill
-counts once. They also cover an imported content: its copy is in the
-directory named by the artifact handle. A shared directory stays until
-the last content releases it. Restore tests reject a manifest that names
-another UID. Chart tests cover the new values, the
+counts once. Two content UIDs for one source use different local directories.
+Removing one leaves the other usable. Restore checks the source UID in the
+manifest and rejects a mismatch. Chart tests cover the new values, the
 mount, and the permissions.
 PageBroker tests cover S3 fills sharing local S3 transaction slots with
 restores. A full byte budget with a free slot still admits a fill. Zero or
@@ -822,12 +832,15 @@ PVC store and for an S3 store, unless it names one.
 - S3 store: a fill and a store restore on one node both succeed. The fill
   reports no full disk and no `SizeLimit`.
 - After a copy is deleted manually, the next restore reads the snapshot
-  store, and the copy is `Failed` with the reason `Missing`.
+  store. With no concurrent changes, the controller reports `Failed` with
+  reason `Missing` and emits `CopyMissing`.
 
 Component tests cover the cases that a cluster test cannot force: a timed-out
 grant applied late, a reselection before the `Removing` write, a restart
 during removal, publication that wins the withdrawal race, and S3 slot
-contention.
+contention. Tests also verify that stale reports cannot mark a replacement
+copy as `Missing`. After a failed status write, a new restore can report the
+missing copy again.
 
 ### Graduation Criteria
 

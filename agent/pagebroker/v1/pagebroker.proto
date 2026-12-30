@@ -168,7 +168,7 @@ message NodeCacheSource
 // A full slot pool returns UNAVAILABLE before any store I/O.
 message FillNodeCacheRequest
 {
-  // The copy lives at artifacts/<artifact_uid>/. Imports use the original artifact UID.
+  // Local PodSnapshotContent UID under artifacts/. An import keeps its original UID in the source.
   string artifact_uid = 1;
   repeated NodeCacheSource sources = 2;
   uint64 free_bytes = 3;        // Room left under the node cache size limit.
@@ -185,7 +185,7 @@ message NodeCacheFillStaged { uint64 size_bytes = 1; }
 // Succeed when both paths are absent. Writable caches clear leftovers at startup.
 message DeleteNodeCacheCopyRequest
 {
-  // The copy lives at artifacts/<artifact_uid>/. Imports use the original artifact UID.
+  // Local PodSnapshotContent UID under artifacts/. An import keeps its original UID in the source.
   string artifact_uid = 1;
 }
 message DeleteNodeCacheCopyComplete {}
@@ -202,6 +202,7 @@ enum NodeCacheCopyState {
 // Check only the path. An empty container name selects the copy directory.
 message ProbeNodeCacheCopyRequest
 {
+  // Local PodSnapshotContent UID of the managed copy.
   string artifact_uid = 1;
   string container_name = 2;
 }
@@ -211,6 +212,7 @@ message ProbeNodeCacheCopyComplete { NodeCacheCopyState state = 1; }
 // A valid ownership marker with an invalid layout yields ARTIFACT_CORRUPT.
 message InspectNodeCacheCopyRequest
 {
+  // Local PodSnapshotContent UID of the managed copy.
   string artifact_uid = 1;
   reserved 2, 3;
   reserved "presence_only", "container_name";

@@ -44,7 +44,7 @@ func policiesForNodes(policies []snapshotv1alpha1.SnapshotCachePolicy, nodes []c
 	return matching
 }
 
-// Imported content stores its original directory UID in its only artifact handle.
+// Imported content stores its original source UID in its only artifact handle.
 // Leave the UID unresolved on malformed metadata so selection can protect an existing copy.
 func nodeCacheArtifactUID(content *snapshotv1alpha1.PodSnapshotContent) string {
 	if !content.IsImported() {
@@ -131,8 +131,8 @@ func selectNodeSnapshots(node *corev1.Node, policies []preparedPolicy, current *
 		}
 	}
 	if spec != nil {
-		// Only copies with a known directory count toward the per-node limit.
-		retainKnownDirectories(spec, current)
+		// Only copies with a known source count toward the per-node limit.
+		retainKnownSources(spec, current)
 		sortAndLimitSnapshots(spec)
 	}
 	return spec
@@ -166,9 +166,9 @@ func selectPolicySnapshots(
 	return selected
 }
 
-// Keep the last known directory while a selected import has an invalid handle.
+// Keep the last known source UID while a selected import has an invalid handle.
 // Unknown new copies wait for a valid handle. Other selections can still change.
-func retainKnownDirectories(desired *snapshotv1alpha1.SnapshotNodeCacheSpec, current *snapshotv1alpha1.SnapshotNodeCache) {
+func retainKnownSources(desired *snapshotv1alpha1.SnapshotNodeCacheSpec, current *snapshotv1alpha1.SnapshotNodeCache) {
 	type identity struct{ uid, name string }
 	var known map[identity]string
 	entries := desired.Snapshots[:0]

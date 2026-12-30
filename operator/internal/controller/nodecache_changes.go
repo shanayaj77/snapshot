@@ -214,13 +214,13 @@ func (r *SnapshotNodeCacheReconciler) onPolicyChange(ctx context.Context, before
 	return r.enqueueMatchingNodes(ctx, selectors, q)
 }
 
-// Log a bad directory once when the content changes, even if many nodes select it.
+// Log an invalid source once when the content changes, even if many nodes select it.
 func logUnresolvedImport(ctx context.Context, content *api.PodSnapshotContent) {
 	if content == nil || !content.IsImported() || !content.DeletionTimestamp.IsZero() || !api.IsPodSnapshotContentSucceeded(content) {
 		return
 	}
 	if nodeCacheArtifactUID(content) == "" {
-		log.FromContext(ctx).Info("Cannot resolve the node cache directory for imported content", "content", content.Name, "uid", content.UID)
+		log.FromContext(ctx).Info("Cannot resolve the source UID for imported content", "content", content.Name, "uid", content.UID)
 	}
 }
 

@@ -1504,7 +1504,7 @@ func (x *NodeCacheSource) GetArtifact() *PublishedArtifact {
 // A full slot pool returns UNAVAILABLE before any store I/O.
 type FillNodeCacheRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The copy lives at artifacts/<artifact_uid>/. Imports use the original artifact UID.
+	// Local PodSnapshotContent UID under artifacts/. An import keeps its original UID in the source.
 	ArtifactUid string             `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
 	Sources     []*NodeCacheSource `protobuf:"bytes,2,rep,name=sources,proto3" json:"sources,omitempty"`
 	FreeBytes   uint64             `protobuf:"varint,3,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"` // Room left under the node cache size limit.
@@ -1624,7 +1624,7 @@ func (x *NodeCacheFillStaged) GetSizeBytes() uint64 {
 // Succeed when both paths are absent. Writable caches clear leftovers at startup.
 type DeleteNodeCacheCopyRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The copy lives at artifacts/<artifact_uid>/. Imports use the original artifact UID.
+	// Local PodSnapshotContent UID under artifacts/. An import keeps its original UID in the source.
 	ArtifactUid   string `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1705,9 +1705,10 @@ func (*DeleteNodeCacheCopyComplete) Descriptor() ([]byte, []int) {
 
 // Check only the path. An empty container name selects the copy directory.
 type ProbeNodeCacheCopyRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ArtifactUid   string                 `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
-	ContainerName string                 `protobuf:"bytes,2,opt,name=container_name,json=containerName,proto3" json:"container_name,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Local PodSnapshotContent UID of the managed copy.
+	ArtifactUid   string `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
+	ContainerName string `protobuf:"bytes,2,opt,name=container_name,json=containerName,proto3" json:"container_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1803,8 +1804,9 @@ func (x *ProbeNodeCacheCopyComplete) GetState() NodeCacheCopyState {
 // Recover ownership and size without reading file contents.
 // A valid ownership marker with an invalid layout yields ARTIFACT_CORRUPT.
 type InspectNodeCacheCopyRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ArtifactUid   string                 `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Local PodSnapshotContent UID of the managed copy.
+	ArtifactUid   string `protobuf:"bytes,1,opt,name=artifact_uid,json=artifactUid,proto3" json:"artifact_uid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
