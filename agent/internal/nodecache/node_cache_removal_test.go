@@ -384,7 +384,9 @@ func TestCacheRemovalRecoversExistingCopyAfterSizeLimit(t *testing.T) {
 			if mode == "new grant" {
 				// Discovery recovered the copy before the next grant. No fill ended.
 				h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, 0) })
-				version := readNodeCache(t, h).ResourceVersion
+				version := h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool {
+					return o.Spec.Source != nil && o.Status.LastGrantUID == o.Spec.Source.GrantUID
+				}).ResourceVersion
 				waitCacheDecision(t, h, func(d localcopy.Decision) bool { return d.Ready && d.ResourceVersion == version })
 			}
 			h.stop()
@@ -430,6 +432,8 @@ func TestCacheRemovalFreedRoomSupersedesInFlightSizeRefusal(t *testing.T) {
 	h.status(func(o *snapshotv1alpha1.SnapshotNodeCache) bool { return cacheRow(o, "old") == nil })
 	once.Do(func() { close(release) })
 	h.call("abort")
+	h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyPending))
+	h.grant(0)
 	h.call("stage")
 	h.call("commit")
 	ready := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))

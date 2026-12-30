@@ -35,32 +35,31 @@ type action struct {
 }
 
 type plannedWork struct {
-	local, fill *operation
-	waitForFill bool
+	local, fill  *operation
+	waitForStore bool
 }
 
 // Apply results and changes in ownership before choosing work that needs
 // a free row, disk space, or access to the same directory.
 func (c *Controller) evaluate(obj *snapshotv1alpha1.SnapshotNodeCache) []action {
+	// Retain completions until PageBroker confirms all transfers stopped.
+	if !c.cleaned {
+		if _, deferred := c.failures[cacheCleanKey]; !deferred && c.local == nil && c.fill == nil {
+			return []action{{kind: actionCleanupDue}}
+		}
+		return nil
+	}
 	var actions []action
-	if c.fill != nil && !cacheGrantMatches(obj, c.fill.snapshot) {
+	if c.fill != nil && !c.fill.matchesGrant(obj) {
 		actions = append(actions, action{kind: actionFillWithdrawn})
 	}
-	if c.cleaned {
-		for i := range obj.Status.Snapshots {
-			row := &obj.Status.Snapshots[i]
-			if snapshotDeselected(obj, row) {
-				actions = append(actions, action{kind: actionSnapshotDeselected, uid: row.ContentUID})
-			}
+	for i := range obj.Status.Snapshots {
+		row := &obj.Status.Snapshots[i]
+		if snapshotDeselected(obj, row) {
+			actions = append(actions, action{kind: actionSnapshotDeselected, uid: row.ContentUID})
 		}
 	}
 	actions = append(actions, c.finished...)
-	if (!c.cleaned || c.drainUID != "") && c.local == nil && c.fill == nil && !c.failures[cacheCleanKey].deferred {
-		return append(actions, action{kind: actionCleanupDue})
-	}
-	if !c.cleaned {
-		return actions
-	}
 	for _, observed := range c.view.drainMissing() {
 		actions = append(actions, action{kind: actionCopyMissing, missing: observed})
 	}
@@ -84,15 +83,14 @@ func (c *Controller) handleAction(next *snapshotv1alpha1.SnapshotNodeCache, work
 	case actionCleanupDue:
 		work.local = &operation{kind: opClean}
 	case actionPlanCopies:
-		c.planCopies(next, work, now)
+		c.planCopies(next, work)
 	}
 }
 
 // Use one grant and space calculation for the whole inspection batch.
-func (c *Controller) planCopies(next *snapshotv1alpha1.SnapshotNodeCache, work *plannedWork, now time.Time) {
-	grant, free := c.fillCandidate(next, work, now)
-	storeReady := grant != nil && c.broker.StoreReady()
-	if checks := c.nextInspections(next, grant, free, storeReady); len(checks) > 0 {
+func (c *Controller) planCopies(next *snapshotv1alpha1.SnapshotNodeCache, work *plannedWork) {
+	grant, free := c.fillCandidate(next)
+	if checks := c.nextInspections(next, grant, free); len(checks) > 0 {
 		work.local = &operation{kind: opInspect, targets: checks}
 		return
 	}
@@ -104,8 +102,8 @@ func (c *Controller) planCopies(next *snapshotv1alpha1.SnapshotNodeCache, work *
 		}
 	}
 	if grant != nil && !needsPendingDiscovery(next, grant, free) {
-		if !storeReady {
-			work.waitForFill = true
+		if !c.broker.StoreReady() {
+			work.waitForStore = true
 			return
 		}
 		if c.local == nil || (c.local.kind == opRemove && c.local.row.ContentUID != grant.ContentUID) {
@@ -115,7 +113,7 @@ func (c *Controller) planCopies(next *snapshotv1alpha1.SnapshotNodeCache, work *
 }
 
 func (c *Controller) nextInspections(next *snapshotv1alpha1.SnapshotNodeCache, grant *snapshotv1alpha1.NodeCacheSnapshot,
-	free uint64, storeReady bool,
+	free uint64,
 ) []inspection {
 	if c.local != nil || c.fill != nil {
 		return nil
@@ -123,5 +121,5 @@ func (c *Controller) nextInspections(next *snapshotv1alpha1.SnapshotNodeCache, g
 	if checks := c.pendingChecks(next); len(checks) > 0 {
 		return checks
 	}
-	return c.discoveryChecks(next, grant, free, storeReady)
+	return c.discoveryChecks(next, grant, free)
 }

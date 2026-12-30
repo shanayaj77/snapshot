@@ -39,19 +39,13 @@ const (
 	cacheRetryInterval = time.Second
 	// Failed local work shares one retry time across the node.
 	cacheLocalRetryInterval = time.Minute
-	// cacheFirstRetryDelay and cacheLaterRetryDelay are the waits after the
-	// first and the second failed fill.
-	cacheFirstRetryDelay = time.Minute
-	cacheLaterRetryDelay = 5 * time.Minute
 	// cacheCleanKey names startup cleanup where the other keys are content UIDs.
 	cacheCleanKey = "/clean"
 )
 
 type localFailure struct {
-	lastError string
-	deferred  bool
-	purpose   inspectionPurpose
-	kind      opKind
+	purpose inspectionPurpose
+	kind    opKind
 }
 
 // Run owns the state for one node. One fill can run alongside a local operation.
@@ -78,17 +72,15 @@ type Controller struct {
 	cacheUID ktypes.UID
 	// lastRead is the last successful read of the object.
 	lastRead time.Time
-	// cleaned is true when PageBroker holds no fill of an earlier run.
+	// Cleanup must finish at startup and after an unconfirmed Abort.
 	cleaned bool
-	// An unconfirmed Abort blocks further fills and checks of this content.
-	drainUID string
 	// fill and local are the running fill and the running short operation.
 	fill, local *operation
 	// finished holds completion actions for the next pass.
 	finished []action
 	// A failed Commit can still have published. Keep its cause until inspection.
 	commitFailure *commitFailure
-	// Local failures share a retry time. Retain errors to log changes and recovery.
+	// Local failures share a retry time.
 	failures map[string]localFailure
 	retryAt  time.Time
 	// API reads and writes retry independently of local work.
@@ -248,7 +240,9 @@ func (c *Controller) reconcile(ctx context.Context) time.Duration {
 			c.keepResultsForRetry(work.fill)
 			return cacheRetryInterval
 		}
-		c.finished = nil
+		if c.cleaned {
+			c.finished = nil
+		}
 		if changed {
 			c.updateCacheView(ctx, next)
 		}
@@ -257,13 +251,10 @@ func (c *Controller) reconcile(ctx context.Context) time.Duration {
 			// Give untried copies a turn before repeating slow checks.
 			if c.local == nil && !c.retryAt.IsZero() && !now.Before(c.retryAt) {
 				c.retryAt = time.Time{}
-				for key, failure := range c.failures {
-					failure.deferred = false
-					c.failures[key] = failure
-				}
+				clear(c.failures)
 				continue
 			}
-			return c.nextWakeDelay(obj, now, work.waitForFill)
+			return c.nextWakeDelay(obj, now, work.waitForStore)
 		}
 		// Reuse the accepted patch response for the next pass.
 		obj = next
@@ -279,7 +270,7 @@ func (c *Controller) keepResultsForRetry(fill *operation) {
 			return a.kind == actionCopiesChecked
 		}
 		// Repeated write failures need only one cancellation for this copy.
-		return a.result.fill == fillCancelled && sameSelection(&a.result.op.snapshot, &fill.snapshot)
+		return a.result.fill == fillCancelled && a.result.op.grantUID == fill.grantUID
 	})
 	if fill != nil {
 		c.finished = append(c.finished, action{kind: actionFillFinished, result: &outcome{op: fill, fill: fillCancelled}})
@@ -327,7 +318,7 @@ func (c *Controller) updateCacheView(ctx context.Context, obj *snapshotv1alpha1.
 	if obj != nil {
 		uid = obj.UID
 	}
-	if failed := c.commitFailure; failed != nil && (obj == nil || fillingRow(obj, failed.contentUID, failed.artifactUID) == nil) {
+	if failed := c.commitFailure; failed != nil && (obj == nil || fillingRow(obj, failed.contentUID, failed.artifactUID, failed.grantUID) == nil) {
 		c.commitFailure = nil
 	}
 	if uid != c.cacheUID {
@@ -352,7 +343,7 @@ func (c *Controller) onNodeCacheReplaced(uid ktypes.UID) {
 	}
 	c.cacheUID, c.finished, c.commitFailure = uid, nil, nil
 	c.writeError = ""
-	if !c.failures[cacheCleanKey].deferred {
+	if _, pending := c.failures[cacheCleanKey]; !pending {
 		c.retryAt = time.Time{}
 	}
 	maps.DeleteFunc(c.failures, func(key string, _ localFailure) bool { return key != cacheCleanKey })
@@ -374,19 +365,19 @@ func (c *Controller) forgetOldChecks(previous, obj *snapshotv1alpha1.SnapshotNod
 }
 
 // A status change moves the heartbeat, but never postpones local retries.
-func (c *Controller) nextWakeDelay(obj *snapshotv1alpha1.SnapshotNodeCache, now time.Time, waitForFill bool) time.Duration {
+func (c *Controller) nextWakeDelay(obj *snapshotv1alpha1.SnapshotNodeCache, now time.Time, waitForStore bool) time.Duration {
 	var wait time.Duration
 	if c.local == nil {
-		if !waitForFill && len(c.failures) == 0 {
+		if !waitForStore && len(c.failures) == 0 {
 			c.retryAt = time.Time{}
-		} else if waitForFill && c.retryAt.IsZero() {
+		} else if waitForStore && c.retryAt.IsZero() {
 			c.retryAt = now.Add(cacheLocalRetryInterval)
 		}
 		if !c.retryAt.IsZero() {
 			wait = c.retryAt.Sub(now)
 		}
 	}
-	if c.heartbeatAllowed(obj) && obj.Status.UpdatedAt != nil {
+	if heartbeatAllowed(obj) && obj.Status.UpdatedAt != nil {
 		heartbeat := obj.Status.UpdatedAt.Add(cacheHeartbeat).Sub(now)
 		if wait == 0 || heartbeat < wait {
 			return heartbeat

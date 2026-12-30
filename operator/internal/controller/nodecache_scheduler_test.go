@@ -104,7 +104,7 @@ func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 		}(), nodeCacheNodeWork},
 		{"source only", cache, func() *snapshotv1alpha1.SnapshotNodeCache {
 			x := cache.DeepCopy()
-			x.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: x.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			x.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: x.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			return x
 		}(), nodeCacheSchedulingWork},
 		{"desired copies", cache, func() *snapshotv1alpha1.SnapshotNodeCache { x := cache.DeepCopy(); x.Spec.Snapshots = nil; return x }(), nodeCacheSchedulingWork},
@@ -114,7 +114,7 @@ func TestNodeCacheEventsCoalesceStartupAndClassifyUpdates(t *testing.T) {
 		{"termination and source", cache, func() *snapshotv1alpha1.SnapshotNodeCache {
 			x := cache.DeepCopy()
 			x.DeletionTimestamp = &metav1.Time{Time: nodeCacheNow}
-			x.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: x.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			x.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: x.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			return x
 		}(), nodeCacheNodeWork},
 		{"replacement and completion", cache, func() *snapshotv1alpha1.SnapshotNodeCache {
@@ -340,8 +340,8 @@ func TestSnapshotNodeCacheTimeoutRetriesWithAFreshList(t *testing.T) {
 			_, err := r.Reconcile(t.Context(), nodeCacheDispatch)
 			require.NoError(t, err)
 			require.Equal(t, "list", calls[2])
-			require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, backing))
 			if committed {
+				require.Equal(t, map[string]string{"a": "uid-c1"}, storedGrants(t, backing))
 				require.Len(t, calls, 3)
 				r.Now = func() time.Time { return nodeCacheNow.Add(6 * time.Minute) }
 				b, err := getNodeCache(t, backing, "b")
@@ -352,7 +352,8 @@ func TestSnapshotNodeCacheTimeoutRetriesWithAFreshList(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, backing))
 			} else {
-				require.Equal(t, []string{"list", "a", "list", "a"}, calls)
+				require.Equal(t, []string{"list", "a", "list", "b"}, calls)
+				require.Equal(t, map[string]string{"b": "uid-c1"}, storedGrants(t, backing))
 			}
 		})
 	}
@@ -697,7 +698,7 @@ func TestNodeCacheRotatesGrantsAcrossEligibleNodes(t *testing.T) {
 	}
 }
 
-func TestNodeCacheRotatesOnlyAfterConfirmedWrites(t *testing.T) {
+func TestNodeCacheNewWaiterPrecedesReturningNode(t *testing.T) {
 	ctx := t.Context()
 	for _, lost := range []bool{false, true} {
 		t.Run(fmt.Sprintf("lost-reply-%t", lost), func(t *testing.T) {
@@ -732,11 +733,7 @@ func TestNodeCacheRotatesOnlyAfterConfirmedWrites(t *testing.T) {
 			require.NoError(t, backing.Status().Update(ctx, &node))
 			_, err = selectAndDispatch(ctx, r)
 			require.NoError(t, err)
-			want["c"] = "uid-c1"
-			if lost {
-				want["c"] = "uid-c2"
-			}
-			require.Equal(t, want, storedGrants(t, backing), "only B received a successful reply, so C is next")
+			require.Equal(t, map[string]string{"a": "uid-c1", "b": "uid-c1"}, storedGrants(t, backing), "A joins the queue before C returns")
 		})
 	}
 }
@@ -798,7 +795,7 @@ func TestSnapshotNodeCacheLateGrantIsCountedBeforeDispatch(t *testing.T) {
 	// A previous leader's grant appears while the informer still shows Y eligible.
 	y, err := getNodeCache(t, live, "y")
 	require.NoError(t, err)
-	y.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: y.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	y.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: y.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, live.Update(t.Context(), y))
 	lists = 0
 	_, err = r.Reconcile(t.Context(), nodeCacheDispatch)
@@ -830,7 +827,7 @@ func TestSnapshotNodeCacheDispatchFailureLeavesRetryToController(t *testing.T) {
 	require.Zero(t, q.Len())
 	require.Zero(t, q.NumRequeues(request))
 	require.Empty(t, timer.delayed)
-	require.Empty(t, timer.checks)
+	require.Equal(t, []time.Duration{time.Minute}, timer.checks)
 }
 
 func TestSnapshotNodeCacheBroadSelectionProcessesEachNodeOnce(t *testing.T) {
@@ -968,7 +965,7 @@ func TestNodeCacheCountsWaitingSourceBeforeItsEvent(t *testing.T) {
 			// A delayed grant is visible before the worker processes its event.
 			a, err := getNodeCache(t, cl, "a")
 			require.NoError(t, err)
-			a.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: a.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			a.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: a.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			require.NoError(t, cl.Update(ctx, a))
 			if age > 0 {
 				a.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-age)}
@@ -1099,7 +1096,7 @@ func TestNodeCacheLateSourcesRestartChecksAndBlockAdmissions(t *testing.T) {
 		before, err := getNodeCache(t, cl, name)
 		require.NoError(t, err)
 		after := before.DeepCopy()
-		after.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: "uid-c1", From: snapshotv1alpha1.NodeCacheSourceFromStore}
+		after.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: "uid-c1", From: snapshotv1alpha1.NodeCacheSourceFromStore}
 		require.NoError(t, cl.Update(ctx, after))
 		events.Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
 	}
@@ -1169,7 +1166,7 @@ func TestNodeCacheUnexpectedGrantRequiresAnotherList(t *testing.T) {
 		if lists == 1 {
 			a, err := getNodeCache(t, c, "a")
 			require.NoError(t, err)
-			a.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: "uid-c1", From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			a.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: "uid-c1", From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			return c.Update(ctx, a)
 		}
 		return nil
@@ -1363,7 +1360,7 @@ func TestNodeCacheGrantRetryResets(t *testing.T) {
 				_, err = r.Reconcile(ctx, request)
 				require.ErrorIs(t, err, failure)
 				require.Contains(t, r.grantRetries, "a")
-				cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: "uid-c1", From: snapshotv1alpha1.NodeCacheSourceFromStore}
+				cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: "uid-c1", From: snapshotv1alpha1.NodeCacheSourceFromStore}
 				require.NoError(t, cl.Update(ctx, cache))
 				r.NonCacheReadClient = cl
 				_, err = r.Reconcile(ctx, request)
@@ -1433,6 +1430,7 @@ func TestNodeCacheLateGrantAfterLeaderChangeBlocksNewFills(t *testing.T) {
 	late, err := getNodeCache(t, cl, "a")
 	require.NoError(t, err)
 	late.Spec.Source = &snapshotv1alpha1.NodeCacheSource{
+		GrantUID:   "4d9d7399-6eb9-476b-8eaf-39f03f269a15",
 		ContentUID: "uid-c1", From: snapshotv1alpha1.NodeCacheSourceFromStore, GrantedAt: &metav1.Time{Time: nodeCacheNow},
 	}
 
@@ -1466,4 +1464,94 @@ func TestNodeCacheLateGrantAfterLeaderChangeBlocksNewFills(t *testing.T) {
 	require.Equal(t, map[string]string{"b": "uid-c2"}, storedGrants(t, cl))
 	complete("b")
 	require.Equal(t, map[string]string{"c": "uid-c1"}, storedGrants(t, cl))
+}
+
+func TestFailedCopyWaitsForSharedGrantCheck(t *testing.T) {
+	for _, delay := range []time.Duration{time.Minute, 5 * time.Minute} {
+		t.Run(delay.String(), func(t *testing.T) {
+			ctx := t.Context()
+			cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c2": snapshotv1alpha1.NodeCacheCopyReady}})...).Build()
+			r, q := nodeCacheWorker(t, cl, 1)
+			timer := &holderTimerQueue{TypedRateLimitingInterface: q}
+			r.workQueue = timer
+			now := nodeCacheNow
+			r.Now = func() time.Time { return now }
+			q.Add(nodeCachePass)
+			drainNodeCacheWork(t, r, q)
+			a, err := getNodeCache(t, cl, "a")
+			require.NoError(t, err)
+			first := a.Spec.Source.GrantUID
+			require.NotEmpty(t, first)
+			attempts := int32(1)
+			if delay > time.Minute {
+				attempts = 2
+			}
+			before := a.DeepCopy()
+			a.Status.LastGrantUID = first
+			a.Status.Snapshots = append(a.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending, Attempts: attempts, LastFailureTime: &metav1.Time{Time: now}})
+			require.NoError(t, cl.Status().Update(ctx, a))
+			timer.checks = nil
+			onNodeCacheChange(before, a, false, q)
+			drainNodeCacheWork(t, r, q)
+			require.Empty(t, storedGrants(t, cl))
+			require.Contains(t, timer.checks, time.Minute)
+			require.Empty(t, timer.delayed)
+			now = now.Add(delay - time.Second)
+			// A restart rebuilds the queue when no node holds a grant.
+			r, q = nodeCacheWorker(t, cl, 1)
+			r.Now = func() time.Time { return now }
+			q.Add(nodeCachePass)
+			drainNodeCacheWork(t, r, q)
+			require.Empty(t, storedGrants(t, cl))
+			now = now.Add(time.Minute)
+			q.Add(nodeCacheHolderCheck)
+			drainNodeCacheWork(t, r, q)
+			a, err = getNodeCache(t, cl, "a")
+			require.NoError(t, err)
+			require.NotNil(t, a.Spec.Source)
+			require.NotEmpty(t, a.Spec.Source.GrantUID)
+			require.NotEqual(t, first, a.Spec.Source.GrantUID)
+			require.Equal(t, first, a.Status.LastGrantUID)
+		})
+	}
+}
+
+func TestFailedNodeRejoinsBehindOtherWaiters(t *testing.T) {
+	cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a"}, queuedNode{name: "b"}, queuedNode{name: "c"})...).Build()
+	r, q := nodeCacheWorker(t, cl, 2)
+	q.Add(nodeCachePass)
+	drainNodeCacheWork(t, r, q)
+	a, err := getNodeCache(t, cl, "a")
+	require.NoError(t, err)
+	before := a.DeepCopy()
+	a.Status.LastGrantUID = a.Spec.Source.GrantUID
+	a.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending, Attempts: 1, LastFailureTime: &metav1.Time{Time: nodeCacheNow}}}
+	require.NoError(t, cl.Status().Update(t.Context(), a))
+	onNodeCacheChange(before, a, false, q)
+	drainNodeCacheWork(t, r, q)
+	require.Equal(t, map[string]string{"b": "uid-c1", "c": "uid-c1"}, storedGrants(t, cl))
+	completeNodeCacheCopy(t, cl, "b", "uid-c1")
+	q.Add(nodeCacheDispatch)
+	drainNodeCacheWork(t, r, q)
+	require.Equal(t, map[string]string{"a": "uid-c2", "c": "uid-c1"}, storedGrants(t, cl))
+}
+
+func TestDelayedNodeCanStartAnotherCopyOnAStatusChange(t *testing.T) {
+	cl := nodeCacheClient(t, grantObjects(queuedNode{name: "a", states: map[string]snapshotv1alpha1.NodeCacheCopyState{"c1": snapshotv1alpha1.NodeCacheCopyPending, "c2": snapshotv1alpha1.NodeCacheCopyFailed}})...).Build()
+	a, err := getNodeCache(t, cl, "a")
+	require.NoError(t, err)
+	a.Status.Snapshots[0].Attempts = 1
+	a.Status.Snapshots[0].LastFailureTime = &metav1.Time{Time: nodeCacheNow}
+	require.NoError(t, cl.Status().Update(t.Context(), a))
+	r, q := nodeCacheWorker(t, cl, 1)
+	q.Add(nodeCachePass)
+	drainNodeCacheWork(t, r, q)
+	require.Empty(t, storedGrants(t, cl))
+	// A capacity reset clears the second copy's failure before the next minute check.
+	before := a.DeepCopy()
+	a.Status.Snapshots = a.Status.Snapshots[:1]
+	require.NoError(t, cl.Status().Update(t.Context(), a))
+	onNodeCacheChange(before, a, false, q)
+	drainNodeCacheWork(t, r, q)
+	require.Equal(t, map[string]string{"a": "uid-c2"}, storedGrants(t, cl))
 }

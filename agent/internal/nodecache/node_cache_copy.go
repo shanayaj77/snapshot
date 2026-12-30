@@ -174,7 +174,7 @@ func needsPendingDiscovery(next *snapshotv1alpha1.SnapshotNodeCache, grant *snap
 }
 
 func (c *Controller) discoveryChecks(next *snapshotv1alpha1.SnapshotNodeCache, grant *snapshotv1alpha1.NodeCacheSnapshot,
-	free uint64, storeReady bool,
+	free uint64,
 ) []inspection {
 	var checks []inspection
 	if needsPendingDiscovery(next, grant, free) && !c.deferredInspection(grant.ContentUID, discoverCopy) {
@@ -185,16 +185,12 @@ func (c *Controller) discoveryChecks(next *snapshotv1alpha1.SnapshotNodeCache, g
 	if len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
 		return checks
 	}
-	// A fill waiting for the store must not delay local discovery.
-	prioritizeFill := storeReady && free > 0
 	for i := range next.Spec.Snapshots {
 		s := &next.Spec.Snapshots[i]
 		if s.ArtifactUID == "" || cacheRow(next, s.ContentUID) != nil || c.deferredInspection(s.ContentUID, discoverCopy) {
 			continue
 		}
-		if _, retry := c.failures[s.ContentUID]; retry && prioritizeFill && s.ContentUID != grant.ContentUID {
-			continue
-		}
+
 		checks = append(checks, newDiscoveryInspection(s))
 	}
 	return checks

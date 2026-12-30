@@ -189,12 +189,12 @@ func fillFinished(before, after *api.SnapshotNodeCache) bool {
 }
 
 // schedulingChanged reports whether the update can change a fill decision. It ignores
-// storage totals, retry details and heartbeats.
+// storage totals and heartbeats.
 func schedulingChanged(before, after *api.SnapshotNodeCache) bool {
 	sameCopy := func(a, b api.NodeCacheSnapshotStatus) bool {
-		return a.ContentUID == b.ContentUID && a.State == b.State
+		return a.ContentUID == b.ContentUID && a.State == b.State && a.Attempts == b.Attempts && a.LastFailureTime.Equal(b.LastFailureTime)
 	}
-	return !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) ||
+	return before.Status.LastGrantUID != after.Status.LastGrantUID || !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) ||
 		!slices.EqualFunc(before.Status.Snapshots, after.Status.Snapshots, sameCopy)
 }
 

@@ -393,17 +393,33 @@ func TestCacheSlowEventDoesNotHoldHeartbeat(t *testing.T) {
 		h.start()
 		h.call("abort")
 		synctest.Wait()
+		// A fresh grant can run while the prior failure event is blocked.
+		release := make(chan struct{})
+		h.broker.stage = func(ctx context.Context, _ FillRequest) (uint64, error) {
+			select {
+			case <-release:
+				return 1, nil
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+		h.grant(0)
+		h.call("stage")
+		synctest.Wait()
 		before := readNodeCache(t, h).Status.UpdatedAt
 		h.clock.Step(time.Minute)
 		synctest.Wait()
 		after := readNodeCache(t, h).Status.UpdatedAt
-		<-h.events
+		close(release)
+		for len(h.events) > 0 {
+			<-h.events
+		}
 		synctest.Wait()
 		require.True(t, after.After(before.Time))
 	})
 }
 
-func TestNodeCacheLogsChangedInspectionErrorsAndRecovery(t *testing.T) {
+func TestNodeCacheLogsEachFailedInspection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(false)
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
@@ -429,7 +445,7 @@ func TestNodeCacheLogsChangedInspectionErrorsAndRecovery(t *testing.T) {
 		require.Len(t, h.broker.inspected(), 4)
 		require.Len(t, entries, 3)
 		require.Contains(t, entries[0], errInspectionDenied.Error())
-		require.Contains(t, entries[1], errCacheUnavailable.Error())
-		require.Contains(t, entries[2], "Node cache operation recovered")
+		require.Contains(t, entries[1], errInspectionDenied.Error())
+		require.Contains(t, entries[2], errCacheUnavailable.Error())
 	})
 }

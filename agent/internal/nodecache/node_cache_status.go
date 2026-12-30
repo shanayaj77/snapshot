@@ -77,7 +77,7 @@ func cacheSelection(obj *snapshotv1alpha1.SnapshotNodeCache, uid string) *snapsh
 // cacheGrant returns the selected copy that the Store source names, if any.
 func cacheGrant(obj *snapshotv1alpha1.SnapshotNodeCache) *snapshotv1alpha1.NodeCacheSnapshot {
 	source := obj.Spec.Source
-	if source == nil || source.From != snapshotv1alpha1.NodeCacheSourceFromStore {
+	if source == nil || source.GrantUID == "" || source.From != snapshotv1alpha1.NodeCacheSourceFromStore {
 		return nil
 	}
 	return cacheSelection(obj, source.ContentUID)
@@ -162,17 +162,6 @@ func readyRow(previous snapshotv1alpha1.NodeCacheSnapshotStatus, artifactUID str
 		State: snapshotv1alpha1.NodeCacheCopyReady, ArtifactUID: artifactUID,
 		Size: resource.NewQuantity(int64(size), resource.BinarySI),
 	}
-}
-
-func cacheRetryAt(row *snapshotv1alpha1.NodeCacheSnapshotStatus) time.Time {
-	if row.LastFailureTime == nil {
-		return time.Time{}
-	}
-	delay := cacheFirstRetryDelay
-	if row.Attempts >= 2 {
-		delay = cacheLaterRetryDelay
-	}
-	return row.LastFailureTime.Add(delay)
 }
 
 // cacheRowsEqual ignores the snapshot name, which follows the selection.
@@ -269,6 +258,13 @@ func (c *Controller) normalize(before, next *snapshotv1alpha1.SnapshotNodeCache,
 	if err != nil {
 		return err
 	}
+	// Discovery can settle a grant without starting a transfer.
+	if grant := cacheGrant(next); grant != nil {
+		row := cacheRow(next, grant.ContentUID)
+		if row != nil && (row.State == snapshotv1alpha1.NodeCacheCopyReady || row.State == snapshotv1alpha1.NodeCacheCopyFailed) {
+			next.Status.LastGrantUID = next.Spec.Source.GrantUID
+		}
+	}
 	limitChanged := before.Status.MaxSize != nil && before.Status.MaxSize.Cmp(c.maxSize) != 0
 	released := before.Status.Used != nil && used.Cmp(*before.Status.Used) < 0
 	if limitChanged || released || removalFinished(before, next) {
@@ -306,18 +302,14 @@ func (c *Controller) normalize(before, next *snapshotv1alpha1.SnapshotNodeCache,
 	return nil
 }
 
-// A grant needs a heartbeat during recovery, a fill or eligible backoff.
-func (c *Controller) heartbeatAllowed(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+// Only a claimed fill or its recovery holds the grant alive.
+func heartbeatAllowed(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
 	grant := cacheGrant(obj)
-	if grant == nil {
+	if grant == nil || obj.Spec.Source.GrantUID != obj.Status.LastGrantUID {
 		return false
 	}
 	row := cacheRow(obj, grant.ContentUID)
-	if row == nil {
-		return false
-	}
-	return row.State == snapshotv1alpha1.NodeCacheCopyFilling ||
-		row.State == snapshotv1alpha1.NodeCacheCopyPending && c.cleaned && c.broker.StoreReady()
+	return row != nil && row.State == snapshotv1alpha1.NodeCacheCopyFilling
 }
 
 // Patch only a changed status or a due heartbeat. The response replaces next.
@@ -330,7 +322,7 @@ func (c *Controller) write(ctx context.Context, obj, next *snapshotv1alpha1.Snap
 		// An object that lists nothing needs no status.
 		changed = false
 	}
-	heartbeat := c.heartbeatAllowed(obj) &&
+	heartbeat := heartbeatAllowed(obj) &&
 		(obj.Status.UpdatedAt == nil || now.Sub(obj.Status.UpdatedAt.Time) >= cacheHeartbeat)
 	if !changed && !heartbeat {
 		return false, nil

@@ -309,7 +309,7 @@ func TestCacheGrantReusesDiscoveryAcrossStoreRetry(t *testing.T) {
 		require.Equal(t, []string{"content-uid"}, h.broker.inspected())
 		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, 0) })
 		synctest.Wait()
-		h.tick(time.Minute)
+		h.grant(0)
 		h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))
 		h.tick(5 * time.Minute)
 		synctest.Wait()

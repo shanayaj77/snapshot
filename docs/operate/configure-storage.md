@@ -372,9 +372,9 @@ sees that the count has reached or exceeded the limit.
 
 A Ready node can receive a grant before its first status update. With a
 matching Store grant, the agent sends minute heartbeats during a fill and
-while resolving its outcome. Between retries, heartbeats require completed
-startup cleanup and store synchronization. An idle agent waiting for either
-prerequisite sends no heartbeat-only update. It still reports real changes.
+while resolving its outcome. It sends no heartbeats between attempts.
+If PageBroker cannot confirm that a transfer stopped, the agent pauses new
+cache work until cleanup succeeds. Existing ready copies remain available.
 
 `status.updatedAt` records any status write. The operator checks active grants
 each minute. Silence must exceed five minutes since the later of
@@ -383,11 +383,10 @@ grant. A real status update extends this window. The operator then delays that
 node for five minutes. An older grant without `grantedAt` expires when
 `updatedAt` is missing or more than five minutes old.
 
-If you already use managed copies with agents that send heartbeats while
-waiting, upgrade the CRDs and operator before the agents. With
-`crdUpgrade.enabled`, the operator installs the CRDs before it starts.
-Wait for the operator rollout to finish before you enable the new agents.
-To roll back, restore the agents that send waiting heartbeats first.
+When you upgrade or roll back the preview, pause new grants, let active
+fills finish and clear old sources. Install the CRDs first. Resume grants
+after the operator and agents use the same grant rules. An older agent
+can repeat a grant. An older operator can hold a slot between attempts.
 
 Create a policy after you install the cache CRDs and upgrade all components:
 
@@ -420,8 +419,11 @@ store and artifact handles share one content and one copy. Distinct local
 content UIDs use separate copies and count separately toward `maxSize`.
 
 `CopyReady`, `CopyFailed`, `CopyRemoved` and `CopyMissing` Events name the result.
-A transient fill failure retries after 1 minute, then 5 minutes, up to three
-attempts. `SizeLimit` spends no attempt and clears when space becomes available.
+After a failure the operator frees the slot and puts the node at the end
+of the queue. It checks waiting nodes on changes and once a minute.
+The same copy needs a new grant. It waits at least one minute after the
+first failure and five minutes after the second. A third failure stops retries.
+`SizeLimit` spends no attempt and clears when space becomes available.
 For `Missing` or `RetriesExhausted`, delete the node's `SnapshotNodeCache` object:
 
 ```bash

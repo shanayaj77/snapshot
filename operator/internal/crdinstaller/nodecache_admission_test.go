@@ -126,6 +126,10 @@ func TestSnapshotNodeCacheSpecAdmission(t *testing.T) {
 	}{
 		{"empty", func(s *snapshotv1.SnapshotNodeCacheSpec) { s.Snapshots = nil }, true},
 		{"listed-source", func(s *snapshotv1.SnapshotNodeCacheSpec) { s.Source = store }, true},
+		{"invalid-grant", func(s *snapshotv1.SnapshotNodeCacheSpec) {
+			s.Source = store.DeepCopy()
+			s.Source.GrantUID = "invalid"
+		}, false},
 		{"unlisted-source", func(s *snapshotv1.SnapshotNodeCacheSpec) {
 			s.Source = &snapshotv1.NodeCacheSource{ContentUID: "other", From: snapshotv1.NodeCacheSourceFromStore}
 		}, false},
@@ -211,6 +215,9 @@ func TestSnapshotNodeCacheStatusAdmission(t *testing.T) {
 	cl := startNodeCacheEnvironment(t)
 	cache := &snapshotv1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "node-17"}}
 	require.NoError(t, cl.Create(t.Context(), cache))
+	cache.Status.LastGrantUID = "invalid"
+	require.True(t, apierrors.IsInvalid(cl.Status().Update(t.Context(), cache)))
+	cache.Status.LastGrantUID = ""
 	transition := metav1.NewTime(time.Date(2026, 11, 29, 13, 59, 0, 0, time.UTC))
 
 	for _, tc := range []struct {
@@ -324,11 +331,14 @@ func TestSnapshotNodeCacheFullObjectWithinWriterBudgetIsStored(t *testing.T) {
 				ContentUID: cache.Spec.Snapshots[0].ContentUID,
 				From:       snapshotv1.NodeCacheSourceFromStore,
 				GrantedAt:  &now,
+				GrantUID:   "4d9d7399-6eb9-476b-8eaf-39f03f269a15",
 			}
 			cache.Spec.UnlistedSnapshotCount = 1000000
 			require.NoError(t, cl.Create(t.Context(), cache))
 
 			size := resource.MustParse("999999999999999")
+			require.Equal(t, "4d9d7399-6eb9-476b-8eaf-39f03f269a15", cache.Spec.Source.GrantUID)
+			cache.Status.LastGrantUID = cache.Spec.Source.GrantUID
 			cache.Status.UpdatedAt = &now
 			cache.Status.Used = &size
 			cache.Status.MaxSize = &size
@@ -356,6 +366,7 @@ func TestSnapshotNodeCacheFullObjectWithinWriterBudgetIsStored(t *testing.T) {
 			require.NoError(t, err)
 			t.Logf("stored object: %d bytes", len(encoded))
 			require.Len(t, stored.Spec.Snapshots, snapshotv1.NodeCacheMaxSnapshots)
+			require.Equal(t, "4d9d7399-6eb9-476b-8eaf-39f03f269a15", stored.Status.LastGrantUID)
 			require.Equal(t, message, stored.Status.Snapshots[0].Message)
 			require.Len(t, stored.Spec.Snapshots[0].ArtifactUID, 256)
 			require.Equal(t, stored.Spec.Snapshots[0].ArtifactUID, stored.Status.Snapshots[0].ArtifactUID)

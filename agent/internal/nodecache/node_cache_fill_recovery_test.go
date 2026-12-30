@@ -416,7 +416,7 @@ func TestCacheKeptCancellationDoesNotChangeANewerFill(t *testing.T) {
 		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, 0) })
 		synctest.Wait()
 
-		// Make a heartbeat due and keep it due: writes fail while A still runs.
+		// Advance time while A is still running.
 		outage.Store(true)
 		h.clock.Step(2 * time.Minute)
 		synctest.Wait()
@@ -431,7 +431,14 @@ func TestCacheKeptCancellationDoesNotChangeANewerFill(t *testing.T) {
 		// Retry after the lost reply.
 		h.clock.Step(time.Second)
 		synctest.Wait()
-		require.EqualValues(t, 2, stages.Load(), "fill B is not in Stage")
+		// B's claim was persisted but Stage never started. Only a new grant can run.
+		require.EqualValues(t, 1, stages.Load())
+		live := readNodeCache(t, h)
+		require.Equal(t, live.Spec.Source.GrantUID, live.Status.LastGrantUID)
+		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyPending)(live))
+		h.grant(0)
+		synctest.Wait()
+		require.EqualValues(t, 2, stages.Load())
 		during := cacheRow(readNodeCache(t, h), "content-uid")
 		require.NotNil(t, during)
 		assert.Equal(t, snapshotv1alpha1.NodeCacheCopyFilling, during.State, "fill B runs under a row that is not Filling")
@@ -445,7 +452,7 @@ func TestCacheKeptCancellationDoesNotChangeANewerFill(t *testing.T) {
 		final := cacheRow(readNodeCache(t, h), "content-uid")
 		require.NotNil(t, final)
 		assert.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, final.State)
-		assert.EqualValues(t, 2, stages.Load(), "the copy that fill B published was downloaded again")
+		assert.EqualValues(t, 2, stages.Load(), "the published copy was downloaded again")
 	})
 }
 
@@ -555,7 +562,8 @@ func TestCacheFailedFillKeepsItsFailureTimeAfterAFailedWrite(t *testing.T) {
 		h.tick(29 * time.Second)
 		synctest.Wait()
 		require.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
-		h.tick(time.Second)
+		h.clock.Step(time.Second)
+		h.grant(0)
 		synctest.Wait()
 		require.EqualValues(t, 2, cacheRow(readNodeCache(t, h), "content-uid").Attempts)
 	})
@@ -710,8 +718,17 @@ func TestNodeCacheLostStartAndReadyResponses(t *testing.T) {
 		h.call("clean")
 		synctest.Wait()
 		require.True(t, lost[snapshotv1alpha1.NodeCacheCopyFilling])
-		// Advance past the lost start reply and let the worker publish.
-		h.clock.Step(time.Second)
+		// Lose the cancellation reply as well. Neither write may start Stage.
+		for range 2 {
+			h.clock.Step(time.Second)
+			synctest.Wait()
+		}
+		live := readNodeCache(t, h)
+		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyPending)(live))
+		require.Zero(t, cacheRow(live, "content-uid").Attempts)
+		require.Equal(t, obj.Spec.Source.GrantUID, live.Status.LastGrantUID)
+		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
+		h.grant(0)
 		synctest.Wait()
 		require.True(t, lost[snapshotv1alpha1.NodeCacheCopyReady])
 		ready := readNodeCache(t, h)

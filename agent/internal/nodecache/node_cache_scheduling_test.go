@@ -95,7 +95,7 @@ func TestNodeCacheCleanupRetriesEachMinuteWithoutHeartbeat(t *testing.T) {
 	})
 }
 
-func TestNodeCacheLocalRetryAndHeartbeatKeepTheirOwnTimes(t *testing.T) {
+func TestNodeCacheLocalRetryContinuesWithoutWaitingHeartbeat(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(true)
 		other := obj.Spec.Snapshots[0]
@@ -124,7 +124,7 @@ func TestNodeCacheLocalRetryAndHeartbeatKeepTheirOwnTimes(t *testing.T) {
 		require.EqualValues(t, 2, cacheRow(failed, "content-uid").Attempts)
 		require.Equal(t, 1, checks)
 
-		// Retry discovery at 60s. The fill failure at 20s moved the heartbeat to 80s.
+		// Retry discovery at 60s. The completed fill needs no heartbeat.
 		h.clock.Step(40 * time.Second)
 		synctest.Wait()
 		require.Equal(t, 2, checks)
@@ -132,7 +132,7 @@ func TestNodeCacheLocalRetryAndHeartbeatKeepTheirOwnTimes(t *testing.T) {
 		h.clock.Step(20 * time.Second)
 		synctest.Wait()
 		live := readNodeCache(t, h)
-		require.True(t, live.Status.UpdatedAt.Time.Equal(h.clock.Now()))
+		require.Equal(t, failed.Status.UpdatedAt, live.Status.UpdatedAt)
 		require.Equal(t, 2, checks)
 		require.Equal(t, []string{"clean", "stage", "abort"}, cacheOperations(h.broker))
 	})
@@ -473,6 +473,9 @@ func TestNodeCacheInspectionTimeoutDoesNotBlockOtherTargets(t *testing.T) {
 		require.Equal(t, int32(2), attempts.Load())
 		require.Equal(t, []string{"clean"}, cacheOperations(h.broker))
 		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, 0) })
+		synctest.Wait()
+		require.Equal(t, int32(2), attempts.Load())
+		h.tick(time.Minute)
 		h.call("stage")
 		h.call("commit")
 		r := h.status(cacheHasState(snapshotv1alpha1.NodeCacheCopyReady))

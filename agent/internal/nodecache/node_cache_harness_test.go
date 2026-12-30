@@ -16,6 +16,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/localcopy/testutil"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -125,8 +126,21 @@ type cacheHarness struct {
 func grantCacheCopy(obj *snapshotv1alpha1.SnapshotNodeCache, index int) {
 	obj.Spec.Source = &snapshotv1alpha1.NodeCacheSource{
 		ContentUID: obj.Spec.Snapshots[index].ContentUID,
+		GrantUID:   uuid.NewString(),
 		From:       snapshotv1alpha1.NodeCacheSourceFromStore,
 	}
+}
+
+func (h *cacheHarness) grant(index int) {
+	h.t.Helper()
+	h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { grantCacheCopy(o, index) })
+}
+
+// The destination was checked before the current transfer was granted.
+func pendingCacheFixture() (*snapshotv1alpha1.SnapshotNodeCache, *snapshotv1alpha1.PodSnapshotContent) {
+	obj, content := cacheFixture(true)
+	obj.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{*cachePending(obj.Spec.Snapshots[0], nil)}
+	return obj, content
 }
 
 func withdrawCacheGrant(obj *snapshotv1alpha1.SnapshotNodeCache) {

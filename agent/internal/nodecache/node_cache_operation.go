@@ -65,6 +65,7 @@ type operation struct {
 	startedAt          time.Time
 	contact            atomic.Int64
 	snapshot           snapshotv1alpha1.NodeCacheSnapshot
+	grantUID           string
 	transactionID      string
 	free               uint64
 	destinationChecked bool
@@ -176,7 +177,7 @@ func (c *Controller) onOperationCompleted(ctx context.Context, result outcome) {
 		c.fill = nil
 		if result.abortFailed {
 			// Clean before the next fill, even if the cache object changed.
-			c.drainUID = op.snapshot.ContentUID
+			c.cleaned = false
 		}
 	} else {
 		c.local = nil
@@ -185,7 +186,6 @@ func (c *Controller) onOperationCompleted(ctx context.Context, result outcome) {
 	if op.kind == opClean {
 		if result.err == nil {
 			c.cleaned = true
-			c.drainUID = ""
 		}
 		c.recordLocalResult(ctx, opClean, cacheCleanKey, result.err, result.at, nil)
 		return
@@ -198,7 +198,7 @@ func (c *Controller) onOperationCompleted(ctx context.Context, result outcome) {
 		// Leave uncertain results in Filling until inspection settles them.
 		if result.fill == fillUncertain {
 			if result.err != nil {
-				c.commitFailure = &commitFailure{op.snapshot.ContentUID, op.snapshot.ArtifactUID, result.err, result.at}
+				c.commitFailure = &commitFailure{op.snapshot.ContentUID, op.snapshot.ArtifactUID, op.grantUID, result.err, result.at}
 			}
 			return
 		}
@@ -242,16 +242,12 @@ func operationLabel(kind opKind, key string) string {
 }
 
 func (c *Controller) recordLocalResult(ctx context.Context, kind opKind, key string, err error, at time.Time, target *inspection) {
-	failure := c.failures[key]
-	if failure.kind != kind {
-		failure = localFailure{kind: kind}
-	}
-	report(ctx, operationLabel(kind, key), err, &failure.lastError)
 	if err == nil {
 		delete(c.failures, key)
 		return
 	}
-	failure.deferred = true
+	log.FromContext(ctx).Error(err, "Node cache operation failed", "operation", operationLabel(kind, key))
+	failure := localFailure{kind: kind}
 	if target != nil {
 		failure.purpose = target.purpose
 	}
@@ -279,6 +275,6 @@ func report(ctx context.Context, operation string, err error, lastError *string)
 }
 
 func (c *Controller) deferredInspection(uid string, purpose inspectionPurpose) bool {
-	failure := c.failures[uid]
-	return uid == c.drainUID || failure.deferred && failure.kind == opInspect && failure.purpose == purpose
+	failure, deferred := c.failures[uid]
+	return deferred && failure.kind == opInspect && failure.purpose == purpose
 }

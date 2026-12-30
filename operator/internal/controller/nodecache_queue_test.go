@@ -42,7 +42,7 @@ func (n queuedNode) objects() []client.Object {
 	}
 	for i := range cache.Spec.Snapshots {
 		if cache.Spec.Snapshots[i].ContentName == n.source {
-			cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: cache.Spec.Snapshots[i].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: cache.Spec.Snapshots[i].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 		}
 	}
 	if n.statusAge >= 0 {
@@ -112,7 +112,7 @@ func TestSnapshotNodeCacheReconcilerQueuesTheFills(t *testing.T) {
 			name:  "a Ready copy releases its source before replacement",
 			limit: 1,
 			nodes: []queuedNode{{name: "n1", source: "c1", states: states{"c1": ready}}, {name: "n2"}},
-			want:  map[string]string{"n1": "c2"},
+			want:  map[string]string{"n2": "c1"},
 		},
 		{
 			name:  "a Failed copy frees the place for another node",
@@ -224,12 +224,12 @@ func TestSnapshotNodeCacheStateAndStatusCapacity(t *testing.T) {
 					if cache, ok := obj.(*snapshotv1alpha1.SnapshotNodeCache); ok {
 						cache.Spec.Snapshots = cache.Spec.Snapshots[:1]
 						if existing {
-							cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: cache.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+							cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: cache.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 						}
 						if tc.state != "" {
 							cache.Status.Snapshots = append(cache.Status.Snapshots, snapshotv1alpha1.NodeCacheSnapshotStatus{
-								ContentUID: "uid-c1", State: tc.state, Attempts: 7,
-								LastFailureTime:    &metav1.Time{Time: nodeCacheNow},
+								ContentUID: "uid-c1", State: tc.state, Attempts: 1,
+								LastFailureTime:    &metav1.Time{Time: nodeCacheNow.Add(-time.Minute)},
 								LastTransitionTime: &metav1.Time{Time: nodeCacheNow.Add(-24 * time.Hour)},
 							})
 						}

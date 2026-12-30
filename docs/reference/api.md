@@ -58,8 +58,10 @@ The operator owns `spec`; the node agent owns `status`. Each list holds up to
 | `spec.source` | object | Only this field authorizes a fill. Absent while the node has no grant. |
 | `spec.source.contentUID` | string | Content UID of the listed copy the node may fill. |
 | `spec.source.from` | string | `Store` to read from the snapshot store. |
+| `spec.source.grantUID` | UUID | Unique ID for one fill attempt. Older sources can omit it. |
 | `spec.source.grantedAt` | timestamp, optional | When the operator granted this source. Older grants can omit it. |
 | `spec.unlistedSnapshotCount` | int32 | Selected copies beyond the list limit; these are not filled. |
+| `status.lastGrantUID` | UUID, optional | Last grant the agent claimed or settled. The agent cannot reuse it. |
 | `status.updatedAt` | timestamp | Time of any status write. Periodic heartbeats follow the [grant rules](../operate/configure-storage.md#manage-copies-with-policies). |
 | `status.used`, `.maxSize` | quantity | Accounted Ready and Removing bytes, and configured limit. Shared directories count once per logical copy. |
 | `status.snapshots` | list | Tracked copies, keyed by `contentUID`. |
@@ -71,7 +73,7 @@ The operator owns `spec`; the node agent owns `status`. Each list holds up to
 | `status.snapshots[].message` | string | Last failure; limited to 256 characters. |
 | `status.snapshots[].attempts` | int32 | Failed attempts, from zero to three. |
 | `status.snapshots[].lastTransitionTime` | timestamp | Time of row creation or the last state change. Older rows can omit it. |
-| `status.snapshots[].lastFailureTime` | timestamp | Time of the last failed attempt; sets the retry deadline. |
+| `status.snapshots[].lastFailureTime` | timestamp | Time from which the operator measures the minimum retry delay. |
 | `status.snapshots[].size` | quantity | Bytes counted while Ready or Removing. |
 
 Rows and selections use the local `PodSnapshotContent` UID as the key.
@@ -84,8 +86,9 @@ copy. It keeps the UID for `Ready`, `Removing`, and `Failed` with reason `Missin
 If the source lookup failed, a withdrawn copy can enter `Removing` without
 an `artifactUID`.
 
-`Pending` retries one minute after the first failure and five minutes after the
-second. The third failure gives `Failed` with `RetriesExhausted`. Cancellation
+The operator releases the slot after each completed attempt. It can issue
+a fresh grant at least one minute after the first failure or five minutes
+after the second. The third failure gives `Failed` with `RetriesExhausted`. Cancellation
 and `SizeLimit` do not add an attempt.
 
 Withdrawal stops new restores from using the copy. After `Removing` is

@@ -52,7 +52,7 @@ func (c *Controller) nextRemoval(next *snapshotv1alpha1.SnapshotNodeCache) *snap
 	for i := range next.Status.Snapshots {
 		row := &next.Status.Snapshots[i]
 		failure := c.failures[row.ContentUID]
-		if row.ContentUID != c.drainUID && row.State == snapshotv1alpha1.NodeCacheCopyRemoving && (failure.kind != opRemove || !failure.deferred) {
+		if row.State == snapshotv1alpha1.NodeCacheCopyRemoving && failure.kind != opRemove {
 			return row
 		}
 	}

@@ -71,7 +71,7 @@ func TestSnapshotNodeCacheReconcilerCreatesAndUpdatesTheList(t *testing.T) {
 	assert.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "first", "c1", "p")}, cache.Spec.Snapshots)
 
 	// The same copy keeps its grant when the list grows.
-	cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: cache.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: cache.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, cl.Update(t.Context(), cache))
 	cache.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
 	require.NoError(t, cl.Status().Update(t.Context(), cache))
@@ -242,7 +242,7 @@ func TestSnapshotNodeCacheAliasesPreserveSourceAndStatus(t *testing.T) {
 	require.NoError(t, err)
 	stored, err := getNodeCache(t, cl, "n1")
 	require.NoError(t, err)
-	stored.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: stored.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	stored.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: stored.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, cl.Update(t.Context(), stored))
 	stored.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow}
 	stored.Status.Snapshots = []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: snapshotv1alpha1.NodeCacheCopyPending}}
@@ -277,7 +277,7 @@ func TestSnapshotNodeCacheContentReplacementLosesOldSource(t *testing.T) {
 	require.NoError(t, err)
 	stored, err := getNodeCache(t, cl, "n1")
 	require.NoError(t, err)
-	stored.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: stored.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	stored.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: stored.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	require.NoError(t, cl.Update(t.Context(), stored))
 	require.NoError(t, cl.Delete(t.Context(), &content))
 	replacement := readyContent("c1")
@@ -316,7 +316,7 @@ func TestNodeCacheChangedDropsHeartbeats(t *testing.T) {
 		{name: "status at freshness boundary", before: func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			o.Status.UpdatedAt = &metav1.Time{Time: nodeCacheNow.Add(-nodeCacheStatusMaxAge)}
 		}},
-		{name: "retry details only", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
+		{name: "retry details only", want: true, after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			row := &o.Status.Snapshots[0]
 			row.Attempts = 1
 			row.Message = "store unavailable"
@@ -391,7 +391,7 @@ func TestNodeCacheChangedDropsHeartbeats(t *testing.T) {
 			o.Status.Snapshots[0].State = snapshotv1alpha1.NodeCacheCopyReady
 		}, want: true},
 		{name: "source granted", after: func(o *snapshotv1alpha1.SnapshotNodeCache) {
-			o.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: o.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			o.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: o.Spec.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 		}, want: true},
 		{name: "deletion begins", after: func(o *snapshotv1alpha1.SnapshotNodeCache) { o.DeletionTimestamp = &metav1.Time{Time: nodeCacheNow} }, want: true},
 	} {
@@ -477,7 +477,7 @@ func TestSnapshotNodeCacheNoPoliciesFinishesWithdrawal(t *testing.T) {
 			node := cacheNode("n1", nil)
 			entry := cacheEntry("team-a", "first", "c1", "p")
 			cache := &snapshotv1alpha1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "cache-uid"}, Spec: snapshotv1alpha1.SnapshotNodeCacheSpec{Snapshots: []snapshotv1alpha1.NodeCacheSnapshot{entry}}, Status: snapshotv1alpha1.SnapshotNodeCacheStatus{Snapshots: []snapshotv1alpha1.NodeCacheSnapshotStatus{{ContentUID: "uid-c1", State: state}}}}
-			cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: entry.ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+			cache.Spec.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: entry.ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 			var lists []client.ObjectList
 			cl := nodeCacheClient(t, &node, cache).WithInterceptorFuncs(interceptor.Funcs{
 				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {

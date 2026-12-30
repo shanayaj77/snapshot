@@ -91,10 +91,15 @@ func TestCacheWithdrawnExhaustedCopyRequiresOwnershipAndConfirmation(t *testing.
 	}
 }
 
-func TestCacheFailedAbortBlocksFillsButAllowsOtherCopies(t *testing.T) {
+func TestCacheFailedAbortPausesWorkUntilCleanup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		obj, content := cacheFixture(true)
+		existing := obj.Spec.Snapshots[0]
+		existing.ContentUID, existing.ContentName, existing.ArtifactUID = "existing", "existing", "existing"
+		obj.Spec.Snapshots = append(obj.Spec.Snapshots, existing)
+		obj.Status.Snapshots = append(obj.Status.Snapshots, readyRow(*cachePending(existing, nil), existing.ArtifactUID, 10))
 		h := newCacheHarness(t, obj, content, interceptor.Funcs{})
+		h.broker.delete = func(context.Context, string) error { return nil }
 		var unresolved bool
 		h.broker.stage = func(context.Context, FillRequest) (uint64, error) { unresolved = true; return 0, errCacheUnavailable }
 		h.broker.abort = func(context.Context) error { return errCacheUnavailable }
@@ -104,11 +109,12 @@ func TestCacheFailedAbortBlocksFillsButAllowsOtherCopies(t *testing.T) {
 			}
 			return nil
 		}
-		h.broker.delete = func(context.Context, string) error { return nil }
+
 		h.start()
 		h.call("clean")
 		synctest.Wait()
 		require.Equal(t, []string{"clean", "stage", "abort", "clean"}, cacheOperations(h.broker))
+		require.True(t, h.controller.RestoreAccess().Lookup("existing").Ready)
 		other := content.DeepCopy()
 		other.Name, other.UID, other.ResourceVersion = "other", "other", ""
 		other.Spec.Source = nil
@@ -118,24 +124,33 @@ func TestCacheFailedAbortBlocksFillsButAllowsOtherCopies(t *testing.T) {
 		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) {
 			s := o.Spec.Snapshots[0]
 			s.ContentName, s.ContentUID = "other", "other"
-			o.Spec.Snapshots = append(o.Spec.Snapshots, s)
+			o.Spec.Snapshots[1] = s
 		})
 		synctest.Wait()
-		row := cacheRow(readNodeCache(t, h), "other")
-		require.NotNil(t, row)
-		require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, row.State)
-		require.Equal(t, "content-uid", row.ArtifactUID)
-		h.edit(func(o *snapshotv1alpha1.SnapshotNodeCache) { o.Spec.Snapshots = o.Spec.Snapshots[:1] })
-		synctest.Wait()
-		require.Equal(t, []string{"clean", "stage", "abort", "clean", "delete"}, cacheOperations(h.broker))
-		require.Equal(t, "other", h.broker.recorded()[4].uid)
+		before := readNodeCache(t, h)
+		require.Nil(t, cacheRow(before, "other"))
+		require.False(t, h.controller.RestoreAccess().Lookup("existing").Ready)
+		require.True(t, cacheHasState(snapshotv1alpha1.NodeCacheCopyFilling)(before))
+		require.Zero(t, cacheRow(before, "content-uid").Attempts)
 		h.tick(time.Minute)
 		synctest.Wait()
-		require.Equal(t, []string{"clean", "stage", "abort", "clean", "delete", "clean"}, cacheOperations(h.broker))
+		require.Equal(t, []string{"clean", "stage", "abort", "clean", "clean"}, cacheOperations(h.broker))
+		require.Equal(t, []string{"content-uid"}, h.broker.inspected())
+		during := readNodeCache(t, h)
+		require.True(t, during.Status.UpdatedAt.After(before.Status.UpdatedAt.Time))
 		unresolved = false
 		h.broker.stage = nil
 		h.tick(time.Minute)
 		synctest.Wait()
-		require.Equal(t, []string{"clean", "stage", "abort", "clean", "delete", "clean", "clean", "stage", "commit"}, cacheOperations(h.broker))
+		live := readNodeCache(t, h)
+		row := cacheRow(live, "content-uid")
+		require.Equal(t, snapshotv1alpha1.NodeCacheCopyPending, row.State)
+		require.EqualValues(t, 1, row.Attempts)
+		require.True(t, row.LastFailureTime.Time.Equal(before.Status.UpdatedAt.Time))
+		require.Equal(t, snapshotv1alpha1.NodeCacheCopyReady, cacheRow(live, "other").State)
+		require.Nil(t, cacheRow(live, "existing"))
+		h.grant(0)
+		synctest.Wait()
+		require.Equal(t, []string{"clean", "stage", "abort", "clean", "clean", "clean", "delete", "stage", "commit"}, cacheOperations(h.broker))
 	})
 }

@@ -294,7 +294,7 @@ func TestSnapshotSelectionsAreIndependentAcrossNodes(t *testing.T) {
 	a := selectNodeSnapshots(&nodes[0], prepared, nil)
 	require.NotNil(t, a)
 	require.Equal(t, []snapshotv1alpha1.NodeCacheSnapshot{cacheEntry("team-a", "model", "c", "first", "shared")}, a.Snapshots)
-	a.Source = &snapshotv1alpha1.NodeCacheSource{ContentUID: a.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
+	a.Source = &snapshotv1alpha1.NodeCacheSource{GrantUID: "4d9d7399-6eb9-476b-8eaf-39f03f269a15", ContentUID: a.Snapshots[0].ContentUID, From: snapshotv1alpha1.NodeCacheSourceFromStore}
 	a.Snapshots[0].Policies[0] = "changed"
 	b := selectNodeSnapshots(&nodes[1], prepared, nil)
 	require.NotNil(t, b)

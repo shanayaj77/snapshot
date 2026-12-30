@@ -21,38 +21,32 @@ func (c *Controller) onFillWithdrawn() {
 }
 
 type commitFailure struct {
-	contentUID, artifactUID string
-	err                     error
-	at                      time.Time
+	contentUID, artifactUID, grantUID string
+	err                               error
+	at                                time.Time
 }
 
 // A late reply only applies to the same directory while it is still Filling.
-func fillingRow(obj *snapshotv1alpha1.SnapshotNodeCache, contentUID, artifactUID string) *snapshotv1alpha1.NodeCacheSnapshotStatus {
+func fillingRow(obj *snapshotv1alpha1.SnapshotNodeCache, contentUID, artifactUID, grantUID string) *snapshotv1alpha1.NodeCacheSnapshotStatus {
 	row := cacheRow(obj, contentUID)
-	if row == nil || row.State != snapshotv1alpha1.NodeCacheCopyFilling || cacheRowArtifactUID(row) != artifactUID {
+	if obj.Status.LastGrantUID != grantUID || row == nil || row.State != snapshotv1alpha1.NodeCacheCopyFilling || cacheRowArtifactUID(row) != artifactUID {
 		return nil
 	}
 	return row
 }
 
-// fillCandidate checks eligibility independently of store readiness.
-func (c *Controller) fillCandidate(next *snapshotv1alpha1.SnapshotNodeCache, work *plannedWork, now time.Time) (*snapshotv1alpha1.NodeCacheSnapshot, uint64) {
+func (op *operation) matchesGrant(obj *snapshotv1alpha1.SnapshotNodeCache) bool {
+	return cacheGrantMatches(obj, op.snapshot) && obj.Spec.Source.GrantUID == op.grantUID
+}
+
+// The operator grants each attempt separately. Discovery must finish first.
+func (c *Controller) fillCandidate(next *snapshotv1alpha1.SnapshotNodeCache) (*snapshotv1alpha1.NodeCacheSnapshot, uint64) {
 	grant := cacheGrant(next)
-	if grant == nil || grant.ArtifactUID == "" {
-		return nil, 0
-	}
-	if c.fill != nil || !c.cleaned || c.drainUID != "" {
+	if c.fill != nil || grant == nil || grant.ArtifactUID == "" || next.Spec.Source.GrantUID == next.Status.LastGrantUID {
 		return nil, 0
 	}
 	row := cacheRow(next, grant.ContentUID)
-	if row != nil && row.State != snapshotv1alpha1.NodeCacheCopyPending {
-		return nil, 0
-	}
-	if row != nil && now.Before(cacheRetryAt(row)) {
-		work.waitForFill = true
-		return nil, 0
-	}
-	if row == nil && len(next.Status.Snapshots) >= snapshotv1alpha1.NodeCacheMaxSnapshots {
+	if row == nil || row.State != snapshotv1alpha1.NodeCacheCopyPending {
 		return nil, 0
 	}
 	for i := range next.Status.Snapshots {
@@ -62,8 +56,7 @@ func (c *Controller) fillCandidate(next *snapshotv1alpha1.SnapshotNodeCache, wor
 		}
 	}
 	free, err := cacheFreeBytes(next, c.maxSize)
-	if err != nil || free == 0 && row == nil {
-		// At capacity, discovery may still recover an existing copy.
+	if err != nil {
 		return nil, 0
 	}
 	return grant, free
@@ -72,6 +65,7 @@ func (c *Controller) fillCandidate(next *snapshotv1alpha1.SnapshotNodeCache, wor
 // Record Filling before starting the worker.
 func (c *Controller) onFillGranted(next *snapshotv1alpha1.SnapshotNodeCache, grant *snapshotv1alpha1.NodeCacheSnapshot, free uint64) *operation {
 	row := cacheRow(next, grant.ContentUID)
+	next.Status.LastGrantUID = next.Spec.Source.GrantUID
 	if free == 0 {
 		// A size refusal does not consume an attempt.
 		setRow(next, *refusedRow(*grant, row))
@@ -84,7 +78,7 @@ func (c *Controller) onFillGranted(next *snapshotv1alpha1.SnapshotNodeCache, gra
 	started.ArtifactUID = grant.ArtifactUID
 	setRow(next, *started)
 	return &operation{
-		kind: opFill, snapshot: *grant.DeepCopy(),
+		kind: opFill, grantUID: next.Status.LastGrantUID, snapshot: *grant.DeepCopy(),
 		free: free, transactionID: uuid.NewString(),
 		destinationChecked: checked,
 	}
@@ -92,7 +86,7 @@ func (c *Controller) onFillGranted(next *snapshotv1alpha1.SnapshotNodeCache, gra
 
 func (c *Controller) onFillFinished(next *snapshotv1alpha1.SnapshotNodeCache, result *outcome) {
 	op := result.op
-	row := fillingRow(next, op.snapshot.ContentUID, op.snapshot.ArtifactUID)
+	row := fillingRow(next, op.snapshot.ContentUID, op.snapshot.ArtifactUID, op.grantUID)
 	if row == nil {
 		return
 	}
@@ -101,7 +95,7 @@ func (c *Controller) onFillFinished(next *snapshotv1alpha1.SnapshotNodeCache, re
 		*row = readyRow(*row, cacheRowArtifactUID(row), result.size)
 	case cacheSelection(next, op.snapshot.ContentUID) == nil:
 		dropRow(next, row.ContentUID)
-	case result.fill == fillCancelled || !cacheGrantMatches(next, op.snapshot):
+	case result.fill == fillCancelled || !op.matchesGrant(next):
 		pending := cachePending(op.snapshot, row)
 		// An unstarted fill has not changed the previously checked directory.
 		if op.startedAt.IsZero() && op.destinationChecked {
@@ -132,7 +126,7 @@ func (target inspection) recoverFill(next *snapshotv1alpha1.SnapshotNodeCache, r
 		setRow(next, *failedRow(*selected, row, errCacheInvalidCopy, now))
 	case target.commitFailure == nil:
 		setRow(next, *failedRow(*selected, row, errCacheInterrupted, now))
-	case errors.Is(target.commitFailure.err, errCacheWithdrawn) || !cacheGrantMatches(next, *selected):
+	case errors.Is(target.commitFailure.err, errCacheWithdrawn) || !cacheGrantMatches(next, *selected) || next.Spec.Source.GrantUID != target.commitFailure.grantUID:
 		setRow(next, *cachePending(*selected, row))
 	default:
 		setRow(next, *failedRow(*selected, row, target.commitFailure.err, target.commitFailure.at))
@@ -273,7 +267,7 @@ func (c *Controller) abort(ctx context.Context, op *operation, err error, commit
 // Use the last acknowledged sizes. Commit never reads the grant from the API.
 func (c *Controller) checkCapacity(op *operation, size uint64) error {
 	obj := c.view.object.Load()
-	if obj == nil || obj.UID != op.cacheUID || !cacheGrantMatches(obj, op.snapshot) {
+	if obj == nil || obj.UID != op.cacheUID || !op.matchesGrant(obj) {
 		op.cancel(errCacheWithdrawn)
 		return errCacheWithdrawn
 	}
